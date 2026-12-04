@@ -1,0 +1,168 @@
+"""Copy-and-fill an existing Silver JSONL template without modifying raw files or template.
+Run from project root. Requires Python 3.10+. Optional packages in requirements.txt.
+"""
+import argparse
+import hashlib
+import os
+import json
+import re
+import sys
+from collections import Counter
+from pathlib import Path, PureWindowsPath
+from .chunking import split_chunks
+from core.processing.filename_normalizer import clean_filename
+from core.processing.metadata_extractor import source_hash
+from core.readers.registry import IMAGE, SUPPORTED, extract
+from core.source.local_client import file_index, resolve_file
+from core.processing.pause import PAUSED_EXIT_CODE
+from core.processing.record_progress import emit_record
+
+VERSION = 'safe-silver-filler-1.2'
+
+
+def template_records(path):
+    with path.open(encoding='utf-8-sig') as source:
+        for number, line in enumerate(source, 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise RuntimeError(f'Invalid template JSON at line {number}: {error}') from error
+            if not isinstance(record, dict):
+                raise RuntimeError(f'Expected object at line {number}')
+            yield number, record
+
+# Xác định các dòng cần xử lý như ảnh dựa trên phần mở rộng của tệp.
+def ocr_image_records(template, root, by_name, by_relative):
+    image_extensions = IMAGE | {'.jfif'}
+    image_rows = set()
+    for number, record in template_records(template):
+        path, _ = resolve_file(record, root, by_name, by_relative)
+        name = record.get('file_name') or PureWindowsPath(record.get('file_path') or '').name
+        suffix = Path(clean_filename(path.name if path else name)).suffix
+        if suffix.casefold() in image_extensions:
+            image_rows.add(number)
+    return image_rows
+
+
+def main(argv=None):
+    from .ocr import add_arguments, open_ocr, validate_arguments
+
+    ap=argparse.ArgumentParser(description='Fill COPY of Silver template JSONL using local raw files')
+    ap.add_argument('--raw-root',required=True,type=Path,help='root folder containing raw project files')
+    ap.add_argument('--template',required=True,type=Path)
+    ap.add_argument('--output',required=True,type=Path)
+    ap.add_argument('--force-output',action='store_true',help='explicitly allow replacing output, never template')
+    ap.add_argument('--verify-hash',action='store_true',help='compute SHA256 to warn about source mismatch (slower)')
+    ap.add_argument("--pause-file", type=Path, help=argparse.SUPPRESS)
+    ap.add_argument("--reuse-base", type=Path, help=argparse.SUPPRESS)
+    ap.add_argument('--oda-path', type=Path, help='ODA File Converter for DWG members inside archives')
+    add_arguments(ap)
+    args=ap.parse_args(argv)
+    validate_arguments(ap, args)
+    root=args.raw_root.resolve(); tmpl=args.template.resolve(); out=args.output.resolve()
+    if not root.is_dir() or not tmpl.is_file(): ap.error('raw-root must be a folder and template must exist')
+    if out == tmpl: ap.error('Refusing to overwrite template')
+    if out.exists() and not args.force_output: ap.error('Output exists. Use a NEW filename or --force-output')
+    if root in out.parents: ap.error('Output must not be inside raw-root')
+    saved = {}
+    if args.reuse_base:
+        for _, record in template_records(args.reuse_base):
+            key = record["document_id"], record["version_id"]
+            saved[key] = record
+    by_name,by_relative=file_index(root)
+    image_rows = ocr_image_records(tmpl, root, by_name, by_relative) if args.ocr else set()
+    images_done = 0
+    if args.ocr:
+        engine = args.ocr if args.ocr == 'google' else f'{args.ocr} ({args.ocr_device})'
+        print(f'OCR ảnh 0/{len(image_rows)} | đang khởi tạo {engine}', flush=True)
+    ocr = open_ocr(
+        args.ocr, args.ocr_min_confidence, args.ocr_device,
+        tesseract_path=args.tesseract_path, tesseract_languages=args.tesseract_languages,
+    ) if args.ocr else None
+    out.parent.mkdir(parents=True,exist_ok=True)
+    counts=Counter(); example=[]
+    profile = VERSION + '|metadata-and-text|no-caption'
+    if ocr:
+        profile += f'|ocr={args.ocr}|device={args.ocr_device}|confidence={args.ocr_min_confidence}'
+    cfg=hashlib.sha256(profile.encode()).hexdigest()
+    report_progress = os.environ.get("SILVER_PROGRESS") == "1"
+    with out.open('x' if not args.force_output else 'w',encoding='utf-8') as dest:
+        if report_progress:
+            print("SILVER_PROGRESS " + json.dumps({"event": "writing", "path": str(out)}), flush=True)
+        for num,r in template_records(tmpl):
+            previous = saved.get((r["document_id"], r["version_id"]))
+            if previous is not None:
+                dest.write(json.dumps(previous, ensure_ascii=False) + "\n")
+                counts[previous["status"]] += 1
+                if num in image_rows:
+                    images_done += 1
+                if report_progress:
+                    dest.flush()
+                    emit_record("record_written", previous, path=out)
+                    print('SILVER_PROGRESS {"event":"file_done"}', flush=True)
+                if args.pause_file and args.pause_file.is_file():
+                    raise SystemExit(PAUSED_EXIT_CODE)
+                continue
+            p,error=resolve_file(r,root,by_name,by_relative)
+            if report_progress:
+                name = r.get("file_name") or r.get("file_path")
+                folder = str(p.parent) if p else None
+                print("SILVER_PROGRESS " + json.dumps({
+                    "event": "file_start", "name": name, "folder": folder,
+                }), flush=True)
+            status='MISSING'
+            detail=''
+            if error:
+                detail=error
+                if error.startswith('ambiguous'): status='AMBIGUOUS'
+            else:
+                try:
+                    expected=str(r.get('content_hash') or '')
+                    if args.verify_hash and re.fullmatch(r'[a-fA-F0-9]{64}', expected) and source_hash(p) != expected.lower():
+                        status='HASH_MISMATCH'
+                        detail='Raw file SHA256 does not match template. Skipped extraction to avoid mixing versions.'
+                    elif (extension := Path(clean_filename(p.name)).suffix.casefold()) not in SUPPORTED and not (ocr and extension == '.jfif'):
+                        status='UNSUPPORTED'
+                        detail=f'No parser registered for extension {p.suffix}. Raw file remains searchable by filename/metadata only.'
+                    else:
+                        chunks,pages,detail,status,complete=extract(p, ocr, oda_path=args.oda_path)
+                        r['chunks']=split_chunks(chunks)
+                        r['page_count']=pages
+                        r['content_complete']=complete
+                except Exception as e:
+                    status='FAILED'
+                    detail=f'{type(e).__name__}: {str(e)[:300]}'
+            r['status']=status
+            r['processing']={'parser_name':VERSION if status not in {'MISSING','AMBIGUOUS','UNSUPPORTED'} else 'not_processed',
+                             'parser_version':VERSION,'config_hash':cfg}
+            r['detail']=detail
+            # Giữ nguyên các trường nguồn và mã định danh đã có.
+            try:
+                dest.write(json.dumps(r,ensure_ascii=False)+'\n')
+                if report_progress or ocr:
+                    dest.flush()
+            except OSError as error:
+                emit_record("record_error", r, path=out, stage="Ghi JSONL", detail=str(error))
+                raise
+            if report_progress:
+                emit_record("record_written", r, path=out)
+                print('SILVER_PROGRESS {"event":"file_done"}', flush=True)
+            if ocr:
+                if num in image_rows:
+                    images_done += 1
+                    chunk_count = len(r.get('chunks') or []) if status == 'PARTIAL' else 0
+                    print(f'OCR ảnh {images_done}/{len(image_rows)} | {status} | '
+                          f'{chunk_count} đoạn OCR | {r.get("file_name") or r.get("file_path")}', flush=True)
+            counts[status]+=1
+            if len(example)<8 and status in {'MISSING','AMBIGUOUS','FAILED','HASH_MISMATCH'}:
+                example.append((r.get('file_name'),status,detail))
+            if args.pause_file and args.pause_file.is_file():
+                raise SystemExit(PAUSED_EXIT_CODE)
+    print(f'Input template: {tmpl}\nRaw folder: {root}\nNew output: {out}')
+    print('Results:',dict(counts))
+    for name,state,note in example: print('  ',state,name, note)
+    print('Original template and all raw files were not modified.')
+
+if __name__=='__main__': main()

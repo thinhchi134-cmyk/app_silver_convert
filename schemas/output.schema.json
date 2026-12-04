@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Silver job result record",
+  "type": "object",
+  "required": ["document_id", "version_id", "file_path", "status", "chunks"],
+  "properties": {
+    "document_id": {"type": "string", "minLength": 1},
+    "version_id": {"type": "string", "minLength": 1},
+    "file_path": {"type": "string", "minLength": 1},
+    "status": {"type": "string"},
+    "detail": {"type": ["string", "null"]},
+    "chunks": {"type": "array", "items": {"type": "object"}}
+  }
+}

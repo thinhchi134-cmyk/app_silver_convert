@@ -1,0 +1,280 @@
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+
+from PySide6.QtWidgets import (
+    QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QStackedWidget,
+    QVBoxLayout, QWidget,
+)
+
+from app.pages.export_page import ExportPage
+from app.pages.input_page import InputPage
+from app.pages.processing_page import ProcessingPage
+from app.pages.source_page import SourcePage
+from app.workers.processing_worker import ProcessingWorker
+from core.processing.pause import FILE_PAUSE_REQUEST, PAUSE_REQUEST, PAUSED_EXIT_CODE
+from core.processing.job_state import output_folder_name
+from core.processing.job_history import checkpoint_path, find_previous_job
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+STYLE = """
+QMainWindow, QWidget#workspace { background: #edf2f7; color: #17273b; }
+QWidget { font-family: "Segoe UI"; font-size: 14px; }
+QFrame#header { background: #142a3c; border-radius: 12px; }
+QLabel#title { color: #ffffff; font-size: 28px; font-weight: 700; }
+QLabel#subtitle { color: #c4d7e6; }
+QFrame#card { background: white; border: 1px solid #d9e2ec; border-radius: 12px; }
+QLabel#section { font-size: 17px; font-weight: 700; color: #142a3c; }
+QLabel#status { color: #17675c; font-weight: 600; }
+QLineEdit, QComboBox, QPushButton {
+    min-height: 34px; border: 1px solid #c6d4e2; border-radius: 6px; padding: 0 10px;
+    background: white; color: #17273b;
+}
+QLineEdit:focus, QComboBox:focus { border-color: #168679; }
+QPushButton:hover { background: #e5f0f4; }
+QPushButton:checked { background: #d9eeeb; border-color: #168679; color: #135d53; font-weight: 700; }
+QPushButton#run { background: #08776b; border-color: #08776b; color: white; font-weight: 700; }
+QPushButton#run:hover { background: #06665c; }
+QPushButton:disabled, QPushButton#run:disabled { background: #ecf0f4; color: #596978; border-color: #d9e2ec; }
+QPlainTextEdit { background: #122536; color: #deebf2; border-radius: 7px; padding: 10px; font-family: Consolas; }
+QProgressBar { background: #dce8ed; border: none; border-radius: 3px; max-height: 6px; }
+QProgressBar::chunk { background: #168679; border-radius: 3px; }
+"""
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Silver Extract")
+        self.resize(960, 750)
+        self.setMinimumSize(700, 680)
+        self.setStyleSheet(STYLE)
+
+        self.output = None
+        self.paused_output = None
+        self.worker = ProcessingWorker(ROOT, self)
+        self.worker.completed.connect(self.finished)
+        self.worker.failed_to_start.connect(self.failed_to_start)
+
+        workspace = QWidget()
+        workspace.setObjectName("workspace")
+        self.setCentralWidget(workspace)
+        layout = QVBoxLayout(workspace)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(14)
+
+        header = QFrame()
+        header.setObjectName("header")
+        heading = QVBoxLayout(header)
+        heading.setContentsMargins(20, 16, 20, 16)
+        title = QLabel("Silver Extract")
+        title.setObjectName("title")
+        subtitle = QLabel("Trích xuất tài liệu dự án và tạo gói upload_ready")
+        subtitle.setObjectName("subtitle")
+        heading.addWidget(title)
+        heading.addWidget(subtitle)
+        layout.addWidget(header)
+
+        self.source_page = SourcePage(lambda: self.show_page(1))
+        self.input_page = InputPage(lambda: self.show_page(0), lambda: self.show_page(2))
+        self.processing_page = ProcessingPage(
+            lambda: self.show_page(1), lambda: self.show_page(3), self.run, self.resume, self.pause,
+            lambda: self.pause(after_file=True), self.abort,
+        )
+        self.export_page = ExportPage(ROOT, lambda: self.show_page(2))
+        self.worker.output_received.connect(self.processing_page.log.append_output)
+        self.worker.progress_received.connect(self.processing_page.progress.receive)
+        self.worker.progress_received.connect(self.processing_page.records.receive)
+        self.worker.progress_received.connect(self.update_pause_control)
+        self.worker.process.started.connect(lambda: self.processing_page.abort_button.setEnabled(True))
+        self.worker.abort_failed.connect(self.abort_failed)
+
+        navigation = QHBoxLayout()
+        self.tabs = []
+        self.pages = QStackedWidget()
+        for index, (name, page) in enumerate((
+            ("Nguồn dữ liệu", self.source_page),
+            ("Đầu vào", self.input_page),
+            ("Xử lý", self.processing_page),
+            ("Xuất kết quả", self.export_page),
+        )):
+            button = QPushButton(name)
+            button.setCheckable(True)
+            button.clicked.connect(lambda checked=False, target=index: self.show_page(target))
+            navigation.addWidget(button, 1)
+            self.tabs.append(button)
+            self.pages.addWidget(page)
+        layout.addLayout(navigation)
+        layout.addWidget(self.pages, 1)
+        self.show_page(0)
+
+    def show_page(self, index):
+        self.pages.setCurrentIndex(index)
+        for number, button in enumerate(self.tabs):
+            button.setChecked(number == index)
+
+    def resume(self):
+        if self.paused_output is not None:
+            self.run(resume_folder=self.paused_output)
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Chọn thư mục kết quả của job cũ", self.export_page.destination.text())
+        if folder:
+            self.run(resume_folder=Path(folder))
+
+    def resume_saved(self, output):
+        output = output.resolve()
+        try:
+            state = json.loads(checkpoint_path(ROOT / "data", output).read_text(encoding="utf-8"))
+            if state["status"] == "complete":
+                raise ValueError("Job này đã hoàn tất.")
+            python = Path(state.get("python") or self.input_page.python.text())
+            if not python.is_file():
+                raise ValueError(f"Không tìm thấy Python đã chọn: {python}")
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            self.processing_page.finish_job(f"Không mở được job cũ. {error}")
+            return
+        self.output = output
+        self.processing_page.start_job()
+        self.export_page.update_result(f"Đang tiếp tục với cấu hình đã lưu tại {output}")
+        self.worker.resume(python.resolve(), output)
+
+    def update_pause_control(self, event):
+        if event.get("event") == "job":
+            self.processing_page.pause_button.setEnabled(True)
+            self.processing_page.file_pause_button.setEnabled(True)
+        elif event.get("event") == "export":
+            self.processing_page.pause_button.setEnabled(False)
+            self.processing_page.file_pause_button.setEnabled(False)
+
+    def pause(self, *, after_file=False):
+        if not self.worker.running:
+            return
+        try:
+            (self.output / (FILE_PAUSE_REQUEST if after_file else PAUSE_REQUEST)).touch()
+        except OSError as error:
+            self.processing_page.log.appendPlainText(f"Không gửi được yêu cầu tạm dừng: {error}")
+            return
+        self.processing_page.pause_button.setEnabled(False)
+        self.processing_page.file_pause_button.setEnabled(False)
+        button = self.processing_page.file_pause_button if after_file else self.processing_page.pause_button
+        button.setText("Đang chờ lưu tệp…" if after_file else "Đang chờ lưu lô…")
+
+    def abort(self):
+        if not self.worker.running:
+            return
+        answer = QMessageBox.question(
+            self, "Dừng job ngay?",
+            "Tệp đang xử lý sẽ bị ngắt. Các JSONL đã ghi checkpoint được giữ lại. "
+            "Lô đang dở có thể phải chạy lại khi tiếp tục.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.processing_page.abort_button.setEnabled(False)
+            if self.worker.abort():
+                self.processing_page.progress.update_status("Đang dừng job…", running=True)
+
+    def abort_failed(self, detail):
+        self.processing_page.abort_button.setEnabled(True)
+        self.processing_page.progress.update_status("Không dừng được job. Xem nhật ký.", running=True)
+        self.processing_page.log.appendPlainText(detail)
+
+    def run(self, *, resume_folder=None):
+        if self.worker.running:
+            return
+        if resume_folder is not None:
+            self.resume_saved(resume_folder)
+            return
+        template = self.input_page.template.text()
+        project = self.input_page.project.text().strip()
+        source = self.source_page.source_path()
+        destination = self.export_page.destination.text()
+        python = self.input_page.python.text()
+        oda = self.input_page.oda.text()
+        tesseract = self.input_page.tesseract.text()
+        languages = self.input_page.tesseract_languages.text().strip() or "vie+eng"
+        for valid, message in (
+            (Path(template).is_file() if template else bool(project), "Chọn template JSONL hoặc nhập mã dự án để quét."),
+            (source and Path(source).is_dir(), "Chọn thư mục tài liệu gốc."),
+            (destination and not Path(destination).is_file(), "Chọn thư mục lưu kết quả."),
+            (python and Path(python).is_file(), "Chọn python.exe của môi trường Silver."),
+            (not oda or Path(oda).is_file(), "Kiểm tra đường dẫn đến ODAFileConverter.exe."),
+            (not tesseract or Path(tesseract).is_file(), "Kiểm tra đường dẫn đến tesseract.exe."),
+        ):
+            if not valid:
+                self.processing_page.finish_job(message)
+                return
+
+        raw_path = Path(source).resolve()
+        template_path = Path(template).resolve() if template else None
+        previous = find_previous_job(ROOT / "data", raw_path, template_path, project)
+        if previous:
+            folder, state = previous
+            dialog = QMessageBox(self)
+            dialog.setWindowTitle("Tìm thấy job trước")
+            dialog.setText(f"{folder.name} · {len(state['completed_batches']):,} lô đã lưu")
+            dialog.setInformativeText("Tiếp tục dùng cấu hình đã lưu. Job mới dùng cấu hình và nơi lưu đang chọn.")
+            resume_button = dialog.addButton("Tiếp tục job cũ", QMessageBox.ButtonRole.AcceptRole)
+            new_button = dialog.addButton("Tạo job mới", QMessageBox.ButtonRole.ActionRole)
+            dialog.addButton(QMessageBox.StandardButton.Cancel)
+            dialog.exec()
+            if dialog.clickedButton() == resume_button:
+                self.resume_saved(folder)
+                return
+            if dialog.clickedButton() != new_button:
+                return
+
+        timestamp = output_folder_name(datetime.now(timezone.utc))
+        self.output = Path(destination).resolve() / timestamp
+        self.paused_output = None
+        self.processing_page.start_job()
+        self.export_page.update_result(f"Đang ghi kết quả vào {self.output}")
+        self.worker.start(
+            Path(python).resolve(), template_path, raw_path, self.output,
+            self.input_page.device.currentData(), Path(oda).resolve() if oda else None,
+            tesseract=Path(tesseract).resolve() if tesseract else None, languages=languages,
+            project=project,
+            vlm=self.input_page.vlm.isChecked(), vlm_model=self.input_page.vlm_model.text().strip(),
+            vlm_limit=self.input_page.vlm_mode.currentData(),
+        )
+
+    def finished(self, code, success):
+        self.processing_page.pause_button.setText("Tạm dừng sau lô")
+        self.processing_page.file_pause_button.setText("Dừng sau tệp")
+        if self.worker.abort_requested and not success and code != PAUSED_EXIT_CODE:
+            for request in (PAUSE_REQUEST, FILE_PAUSE_REQUEST):
+                try:
+                    (self.output / request).unlink(missing_ok=True)
+                except OSError as error:
+                    self.processing_page.log.appendPlainText(str(error))
+            self.paused_output = self.output
+            self.processing_page.finish_job("Đã dừng ngay. Các lô đã lưu vẫn có thể tiếp tục.")
+            self.export_page.update_result("Job đã dừng. Kết quả chưa hoàn tất.", self.output)
+        elif code == PAUSED_EXIT_CODE:
+            self.paused_output = self.output
+            self.processing_page.finish_job("Đã tạm dừng và lưu checkpoint. Bấm Tiếp tục job để chạy tiếp.")
+            self.export_page.update_result("Job đang tạm dừng. Có thể xem báo cáo của các lô đã lưu.", self.output)
+        elif success:
+            self.paused_output = None
+            self.processing_page.finish_job("Đã xử lý xong", success=True)
+            ready = self.output / "upload_ready"
+            message = f"Gói upload_ready đã sẵn sàng tại {ready}" if ready.is_dir() else f"Kết quả tại {self.output}"
+            self.export_page.update_result(message, self.output)
+            self.show_page(3)
+        else:
+            self.processing_page.finish_job(f"Xử lý thất bại (mã {code}). Xem nhật ký.")
+            self.export_page.update_result("Job gặp lỗi. Xem nhật ký ở trang Xử lý.", self.output)
+
+    def failed_to_start(self, detail):
+        self.processing_page.finish_job("Không mở được Python xử lý.")
+        self.processing_page.log.appendPlainText(detail)
+        self.export_page.update_result("Job chưa khởi động. Xem nhật ký ở trang Xử lý.")
+
+    def closeEvent(self, event):
+        if self.worker.running:
+            self.processing_page.progress.update_status("Có thể đóng cửa sổ sau khi job kết thúc.", running=True)
+            event.ignore()
+        else:
+            super().closeEvent(event)

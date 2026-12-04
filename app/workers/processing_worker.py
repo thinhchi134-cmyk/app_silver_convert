@@ -1,0 +1,114 @@
+from codecs import getincrementaldecoder
+import json
+import re
+
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Signal
+
+
+class ProcessingWorker(QObject):
+    output_received = Signal(str)
+    progress_received = Signal(dict)
+    completed = Signal(int, bool)
+    failed_to_start = Signal(str)
+    abort_failed = Signal(str)
+
+    def __init__(self, root, parent=None):
+        super().__init__(parent)
+        self.process = QProcess(self)
+        self.decoder = getincrementaldecoder("utf-8")(errors="replace")
+        self.pending = ""
+        environment = QProcessEnvironment.systemEnvironment()
+        environment.insert("PYTHONIOENCODING", "utf-8")
+        environment.insert("PYTHONUNBUFFERED", "1")
+        environment.insert("SILVER_PROGRESS", "1")
+        self.process.setProcessEnvironment(environment)
+        self.process.setWorkingDirectory(str(root))
+        self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.process.readyReadStandardOutput.connect(self.read_output)
+        self.process.finished.connect(self.finish)
+        self.process.errorOccurred.connect(self.handle_error)
+        self.stop_process = QProcess(self)
+        self.stop_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.stop_process.finished.connect(self.stop_finished)
+        self.stop_process.errorOccurred.connect(self.stop_error)
+        self.abort_requested = False
+
+    @property
+    def running(self):
+        return self.process.state() != QProcess.ProcessState.NotRunning
+
+    def start(self, python, template, raw_root, output, device, oda, *,
+              tesseract=None, languages="vie+eng", project=None,
+              vlm=False, vlm_model="", vlm_limit=30):
+        args = [
+            "-u", "-m", "core.processing.pipeline",
+            "--raw-root", str(raw_root),
+            "--output", str(output), "--ocr-device", device,
+        ]
+        args.extend(["--template", str(template)] if template else ["--project", project])
+        if oda:
+            args.extend(["--oda-path", str(oda)])
+        if tesseract:
+            args.extend(["--tesseract-path", str(tesseract), "--tesseract-languages", languages])
+        if vlm:
+            args.extend(["--vlm", "--vlm-limit", str(vlm_limit)])
+            if vlm_model:
+                args.extend(["--vlm-model", vlm_model])
+        self.decoder.reset()
+        self.pending = ""
+        self.abort_requested = False
+        self.process.start(str(python), args)
+
+    def resume(self, python, output):
+        self.decoder.reset()
+        self.pending = ""
+        self.abort_requested = False
+        self.process.start(str(python), ["-u", "-m", "core.processing.pipeline", "--resume", "--output", str(output)])
+
+    def abort(self):
+        pid = self.process.processId()
+        if not pid or self.stop_process.state() != QProcess.ProcessState.NotRunning:
+            return False
+        self.abort_requested = True
+        self.stop_process.start("taskkill.exe", ["/PID", str(pid), "/T", "/F"])
+        return True
+
+    def stop_finished(self, code, exit_status):
+        message = bytes(self.stop_process.readAllStandardOutput()).decode(errors="replace").strip()
+        if code and self.running:
+            self.abort_requested = False
+            self.abort_failed.emit(message or f"taskkill trả mã {code}.")
+
+    def stop_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart and self.running:
+            self.abort_requested = False
+            self.abort_failed.emit(self.stop_process.errorString())
+
+    def read_output(self, *, final=False):
+        self.pending += self.decoder.decode(bytes(self.process.readAllStandardOutput()), final=final)
+        lines = self.pending.split("\n")
+        self.pending = lines.pop() if not final else ""
+        log = []
+        for index, line in enumerate(lines):
+            prefix = "SILVER_PROGRESS "
+            if line.startswith(prefix):
+                try:
+                    event = json.loads(line[len(prefix):])
+                except ValueError:
+                    pass
+                else:
+                    if isinstance(event, dict):
+                        self.progress_received.emit(event)
+                        continue
+            ending = "" if final and index == len(lines) - 1 else "\n"
+            log.append(re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line) + ending)
+        if log:
+            self.output_received.emit("".join(log))
+
+    def finish(self, code, exit_status):
+        self.read_output(final=True)
+        self.completed.emit(code, code == 0 and exit_status == QProcess.ExitStatus.NormalExit)
+
+    def handle_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.failed_to_start.emit(self.process.errorString())
