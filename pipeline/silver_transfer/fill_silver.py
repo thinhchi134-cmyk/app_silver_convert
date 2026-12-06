@@ -58,6 +58,7 @@ def main(argv=None):
     ap.add_argument("--pause-file", type=Path, help=argparse.SUPPRESS)
     ap.add_argument("--reuse-base", type=Path, help=argparse.SUPPRESS)
     ap.add_argument('--oda-path', type=Path, help='ODA File Converter for DWG members inside archives')
+    ap.add_argument('--archive-temp-dir', type=Path, help='Parent directory for temporary archive extraction')
     add_arguments(ap)
     args=ap.parse_args(argv)
     validate_arguments(ap, args)
@@ -127,7 +128,15 @@ def main(argv=None):
                         status='UNSUPPORTED'
                         detail=f'No parser registered for extension {p.suffix}. Raw file remains searchable by filename/metadata only.'
                     else:
-                        chunks,pages,detail,status,complete=extract(p, ocr, oda_path=args.oda_path)
+                        archive_progress = None
+                        if extension == '.zip':
+                            archive_progress = {"archives": {}, "files": {}, "sha256": source_hash(p)}
+                        chunks,pages,detail,status,complete=extract(
+                            p, ocr, oda_path=args.oda_path, archive_temp_dir=args.archive_temp_dir,
+                            archive_progress=archive_progress,
+                        )
+                        if archive_progress is not None and status == "PARTIAL":
+                            r["archive_progress"] = archive_progress
                         r['chunks']=split_chunks(chunks)
                         r['page_count']=pages
                         r['content_complete']=complete

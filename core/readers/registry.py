@@ -28,10 +28,13 @@ READERS = {
 }
 
 # trích xuất phần mở rộng của tệp từ đường dẫn, xác định reader thích hợp dựa trên phần mở rộng và gọi reader đó để đọc nội dung tệp.
-def extract(path, ocr=None, *, oda_path=None):
+def extract(path, ocr=None, *, oda_path=None, archive_temp_dir=None, archive_progress=None):
     ext = Path(clean_filename(path.name)).suffix.casefold()
     if ext in ARCHIVES or ext in LEGACY_OFFICE:
-        return other_readers.read_container(path, ext, ocr, extract, SUPPORTED, oda_path)
+        return other_readers.read_container(
+            path, ext, ocr, extract, SUPPORTED, oda_path, archive_temp_dir=archive_temp_dir,
+            archive_progress=archive_progress,
+        )
     reader = READERS.get(ext)
     if ext == '.jfif' and ocr is not None:
         reader = image_reader.read

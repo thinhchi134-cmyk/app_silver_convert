@@ -16,7 +16,7 @@ from core.source.manifest import read_jobs
 from core.source.folder_scanner import scan_folder
 from core.source.smb_client import resolve_share
 from core.processing.job_state import (
-    job_environment, log_event, output_folder_name, retain_partial, run_command,
+    DEFAULT_JOB_TEMP_DIR, job_environment, log_event, output_folder_name, retain_partial, run_command,
     save_batch_errors, save_json, summarize, summarize_errors,
 )
 from core.ai.ai_client import DEFAULT_MODEL, OllamaClient
@@ -55,6 +55,14 @@ def run(options):
     tesseract = options.tesseract_path.resolve(strict=True) if options.tesseract_path else None
     if tesseract and not tesseract.is_file():
         raise ValueError(f"Đường dẫn Tesseract phải trỏ đến tệp thực thi: {tesseract}")
+    archive_temp_dir = getattr(options, "archive_temp_dir", None)
+    if archive_temp_dir:
+        options.archive_temp_dir = archive_temp_dir.resolve()
+        try:
+            with TemporaryDirectory(prefix="silver_archive_", dir=options.archive_temp_dir):
+                pass
+        except OSError as error:
+            raise ValueError(f"Không dùng được thư mục giải nén tạm {options.archive_temp_dir}: {error}") from error
     if options.vlm:
         try:
             OllamaClient(options.vlm_model).check()
@@ -77,9 +85,9 @@ def run(options):
     if options.resume and not checkpoint.is_file():
         raise ValueError(f"Không tìm thấy checkpoint cho {output}")
     log_path = DATA / "logs" / f"{job_id}.log"
-    for directory in (job, log_path.parent, DATA / "temp", DATA / "cache"):
+    for directory in (job, log_path.parent, DEFAULT_JOB_TEMP_DIR, DATA / "cache"):
         directory.mkdir(parents=True, exist_ok=True)
-    with lock_job(output), TemporaryDirectory(prefix="silver-", dir=DATA / "temp") as scratch:
+    with lock_job(output), TemporaryDirectory(prefix="silver-", dir=DEFAULT_JOB_TEMP_DIR) as scratch:
         if job != output:
             save_json(output / "job_location.json", {"job_directory": str(job), "log_file": str(log_path)})
         with job_environment(scratch, DATA / "cache"), log_path.open("a", encoding="utf-8") as log:
@@ -117,6 +125,8 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
     }
     if options.vlm:
         settings.update(vlm_model=options.vlm_model, vlm_limit=options.vlm_limit)
+    if getattr(options, "archive_temp_dir", None):
+        settings["archive_temp_dir"] = str(options.archive_temp_dir)
     if options.resume:
         if state["settings"] != settings:
             raise ValueError("Cấu hình phải giống lần chạy đầu để tiếp tục.")
@@ -251,6 +261,9 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         if options.processing_group:
             args.extend(["--processing-group", options.processing_group])
         run_command([sys.executable, "-m", "silver_transfer.export_silver_upload", *args], log, cwd=ENGINE)
+    from core.processing.archive_retry import save_report
+
+    save_report(output, job / "output.jsonl")
     state["status"] = "complete"
     save_json(checkpoint, state)
     log_event(log, f"Hoàn tất: {output}")
@@ -300,6 +313,8 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
         args.extend(["--reuse-base", str(reuse / "silver_base.jsonl")])
     if oda:
         args.extend(["--oda-path", str(oda)])
+    if getattr(options, "archive_temp_dir", None):
+        args.extend(["--archive-temp-dir", str(options.archive_temp_dir)])
     if use_vlm:
         args.append("--defer-handoff")
     if group in OCR_GROUPS:
@@ -345,6 +360,8 @@ def restore_options(options):
     options.manifest = Path(settings["source"]) if settings["source_mode"] == "manifest" else None
     options.project = settings["project"]
     options.oda_path = Path(settings["oda"]) if settings["oda"] else None
+    archive_temp_dir = settings.get("archive_temp_dir")
+    options.archive_temp_dir = Path(archive_temp_dir) if archive_temp_dir else None
     options.tesseract_path = Path(settings["tesseract"]) if settings["tesseract"] else None
     options.tesseract_languages = settings["languages"]
     options.ocr_device = settings["ocr_device"]
@@ -366,7 +383,9 @@ def main(argv=None):
     parser.add_argument("--raw-root", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--retry-partial-zip", action="store_true")
     parser.add_argument("--oda-path", type=Path)
+    parser.add_argument("--archive-temp-dir", type=Path)
     parser.add_argument("--tesseract-path", type=Path)
     parser.add_argument("--tesseract-languages", default="vie+eng")
     parser.add_argument("--processing-group")
@@ -377,6 +396,15 @@ def main(argv=None):
     parser.add_argument("--vlm-model", default=DEFAULT_MODEL)
     parser.add_argument("--vlm-limit", type=int, default=30)
     options = parser.parse_args(argv)
+    if options.retry_partial_zip:
+        if not options.output or options.resume:
+            parser.error("--retry-partial-zip cần --output của job đã hoàn tất.")
+        try:
+            retry_partial_zip(options)
+            return 0
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"Lỗi xử lý tiếp ZIP: {error}", file=sys.stderr)
+            return 1
     if options.vlm_limit < 0:
         parser.error("--vlm-limit phải từ 0 trở lên. Dùng 0 để xử lý tất cả ảnh đủ điều kiện.")
     if options.resume and not options.output:
@@ -399,6 +427,35 @@ def main(argv=None):
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         print(f"Lỗi quy trình Silver: {error}", file=sys.stderr)
         return 1
+
+
+def retry_partial_zip(options):
+    from core.ocr.ocr_router import open_ocr
+    from core.processing.archive_retry import retry
+
+    output = options.output.resolve(strict=True)
+    chosen_temp = options.archive_temp_dir
+    with lock_job(output):
+        checkpoint = checkpoint_path(DATA, output)
+        state = json.loads(checkpoint.read_text(encoding="utf-8"))
+        if state["status"] != "complete":
+            raise ValueError("Hoàn tất job trước khi xử lý tiếp ZIP PARTIAL.")
+        restore_options(options)
+        archive_temp = chosen_temp or options.archive_temp_dir
+        if archive_temp:
+            archive_temp = archive_temp.resolve(strict=True)
+            if not archive_temp.is_dir():
+                raise ValueError(f"Thư mục giải nén tạm không hợp lệ: {archive_temp}")
+        raw = resolve_share(options.raw_root) if str(options.raw_root).startswith("\\\\") else options.raw_root.resolve(strict=True)
+        scratch_root = DEFAULT_JOB_TEMP_DIR
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="silver-zip-retry-", dir=scratch_root) as scratch:
+            with job_environment(scratch, DATA / "cache"):
+                ocr = open_ocr("paddle", 0.85, options.ocr_device,
+                               tesseract_path=options.tesseract_path,
+                               tesseract_languages=options.tesseract_languages)
+                retry(output, checkpoint.parent / "output.jsonl", raw, ocr,
+                      oda_path=options.oda_path, archive_temp_dir=archive_temp or Path(scratch))
 
 
 if __name__ == "__main__":

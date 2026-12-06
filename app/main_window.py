@@ -83,7 +83,8 @@ class MainWindow(QMainWindow):
             lambda: self.show_page(1), lambda: self.show_page(3), self.run, self.resume, self.pause,
             lambda: self.pause(after_file=True), self.abort,
         )
-        self.export_page = ExportPage(ROOT, lambda: self.show_page(2))
+        self.retrying_zip = False
+        self.export_page = ExportPage(ROOT, lambda: self.show_page(2), self.retry_partial_zip, self.open_saved_export)
         self.worker.output_received.connect(self.processing_page.log.append_output)
         self.worker.progress_received.connect(self.processing_page.progress.receive)
         self.worker.progress_received.connect(self.processing_page.records.receive)
@@ -193,6 +194,7 @@ class MainWindow(QMainWindow):
         destination = self.export_page.destination.text()
         python = self.input_page.python.text()
         oda = self.input_page.oda.text()
+        archive_temp_dir = self.input_page.archive_temp_dir.text()
         tesseract = self.input_page.tesseract.text()
         languages = self.input_page.tesseract_languages.text().strip() or "vie+eng"
         for valid, message in (
@@ -201,6 +203,7 @@ class MainWindow(QMainWindow):
             (destination and not Path(destination).is_file(), "Chọn thư mục lưu kết quả."),
             (python and Path(python).is_file(), "Chọn python.exe của môi trường Silver."),
             (not oda or Path(oda).is_file(), "Kiểm tra đường dẫn đến ODAFileConverter.exe."),
+            (not archive_temp_dir or Path(archive_temp_dir).is_dir(), "Chọn thư mục giải nén tạm đã tồn tại."),
             (not tesseract or Path(tesseract).is_file(), "Kiểm tra đường dẫn đến tesseract.exe."),
         ):
             if not valid:
@@ -236,11 +239,49 @@ class MainWindow(QMainWindow):
             self.input_page.device.currentData(), Path(oda).resolve() if oda else None,
             tesseract=Path(tesseract).resolve() if tesseract else None, languages=languages,
             project=project,
+            archive_temp_dir=Path(archive_temp_dir).resolve() if archive_temp_dir else None,
             vlm=self.input_page.vlm.isChecked(), vlm_model=self.input_page.vlm_model.text().strip(),
             vlm_limit=self.input_page.vlm_mode.currentData(),
         )
 
+    def open_saved_export(self):
+        if self.worker.running:
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Chọn thư mục kết quả của job", self.export_page.destination.text())
+        if folder:
+            self.export_page.update_result(f"Kết quả đã lưu tại {folder}", Path(folder))
+
+    def retry_partial_zip(self):
+        if self.worker.running or self.export_page.output is None:
+            return
+        output = self.export_page.output.resolve()
+        try:
+            state = json.loads(checkpoint_path(ROOT / "data", output).read_text(encoding="utf-8"))
+            if state["status"] != "complete":
+                raise ValueError("Job chưa hoàn tất.")
+            python = Path(state.get("python") or self.input_page.python.text()).resolve(strict=True)
+            temp = self.input_page.archive_temp_dir.text()
+            archive_temp = Path(temp).resolve(strict=True) if temp else None
+            if archive_temp and not archive_temp.is_dir():
+                raise ValueError("Chọn thư mục giải nén tạm đã tồn tại.")
+        except (OSError, ValueError, KeyError) as error:
+            self.export_page.status.setText(str(error))
+            return
+        self.output = output
+        self.retrying_zip = True
+        self.processing_page.start_job()
+        self.export_page.update_result(f"Đang xử lý tiếp ZIP tại {output}")
+        self.show_page(2)
+        self.worker.retry_zip(python, output, archive_temp)
+
     def finished(self, code, success):
+        if self.retrying_zip:
+            self.retrying_zip = False
+            message = "Đã cập nhật zip_patch.jsonl và danh sách ZIP PARTIAL." if success else f"Xử lý tiếp ZIP bị gián đoạn (mã {code})."
+            self.processing_page.finish_job(message, success=success)
+            self.export_page.update_result(message, self.output)
+            self.show_page(3)
+            return
         self.processing_page.pause_button.setText("Tạm dừng sau lô")
         self.processing_page.file_pause_button.setText("Dừng sau tệp")
         if self.worker.abort_requested and not success and code != PAUSED_EXIT_CODE:
@@ -268,6 +309,7 @@ class MainWindow(QMainWindow):
             self.export_page.update_result("Job gặp lỗi. Xem nhật ký ở trang Xử lý.", self.output)
 
     def failed_to_start(self, detail):
+        self.retrying_zip = False
         self.processing_page.finish_job("Không mở được Python xử lý.")
         self.processing_page.log.appendPlainText(detail)
         self.export_page.update_result("Job chưa khởi động. Xem nhật ký ở trang Xử lý.")

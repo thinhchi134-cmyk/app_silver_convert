@@ -3,14 +3,14 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QHeaderView, QTableWidget, QTableWidgetItem
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QHeaderView, QTabWidget, QTableWidget, QTableWidgetItem
 
 from app.components.file_browser import FileBrowser
 from app.pages import Page
 
 
 class ExportPage(Page):
-    def __init__(self, root, go_back):
+    def __init__(self, root, go_back, retry_zip, open_job):
         super().__init__("Xuất kết quả")
         self.output = None
         self.destination = FileBrowser("Chọn nơi lưu các lần chạy", initial=str(root / "data" / "output"))
@@ -26,7 +26,14 @@ class ExportPage(Page):
         self.review.setHorizontalHeaderLabels(("Tệp nguồn", "Trạng thái", "Lý do"))
         self.review.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.review.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.content.addWidget(self.review, 1)
+        tabs = QTabWidget()
+        tabs.addTab(self.review, "Lỗi xử lý")
+        self.zip_review = QTableWidget(0, 5)
+        self.zip_review.setHorizontalHeaderLabels(("ZIP nguồn", "Đã thử / đã thấy", "Hoàn tất", "Có trong JSONL", "Lý do"))
+        self.zip_review.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.zip_review.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        tabs.addTab(self.zip_review, "ZIP PARTIAL")
+        self.content.addWidget(tabs, 1)
         self.open_errors = QPushButton("Mở báo cáo lỗi")
         self.open_errors.setEnabled(False)
         self.open_errors.clicked.connect(self.open_error_report)
@@ -36,10 +43,17 @@ class ExportPage(Page):
         self.open_button = QPushButton("Mở kết quả")
         self.open_button.setEnabled(False)
         self.open_button.clicked.connect(self.open_result)
+        self.retry_zip = QPushButton("Xử lý tiếp ZIP")
+        self.retry_zip.setEnabled(False)
+        self.retry_zip.clicked.connect(retry_zip)
+        select_job = QPushButton("Chọn job đã lưu…")
+        select_job.clicked.connect(open_job)
         actions.addWidget(back)
         actions.addStretch()
         actions.addWidget(self.open_errors)
         actions.addWidget(self.open_button)
+        actions.addWidget(select_job)
+        actions.addWidget(self.retry_zip)
         self.content.addLayout(actions)
 
     def update_result(self, message, directory=None):
@@ -47,6 +61,34 @@ class ExportPage(Page):
         self.status.setText(message)
         self.open_button.setEnabled(directory is not None and directory.is_dir())
         self.load_review(directory)
+        self.load_zip_review(directory)
+
+    def load_zip_review(self, directory):
+        self.zip_review.setRowCount(0)
+        self.retry_zip.setEnabled(False)
+        report = directory / "zip_partial.jsonl" if directory else None
+        if not report or not report.is_file():
+            return
+        try:
+            with report.open(encoding="utf-8") as stream:
+                for line in stream:
+                    record = json.loads(line)
+                    row = self.zip_review.rowCount()
+                    self.zip_review.insertRow(row)
+                    attempted = record["files_processed"]
+                    seen = record["files_discovered"]
+                    for column, value in enumerate((
+                        record["file_path"], f"{attempted}/{seen}" if seen is not None else None,
+                        record["files_completed"], record["files_in_jsonl"], record["detail"],
+                    )):
+                        text = str(value) if value is not None else "—"
+                        item = QTableWidgetItem(text)
+                        item.setToolTip(text)
+                        self.zip_review.setItem(row, column, item)
+                    if seen is not None:
+                        self.retry_zip.setEnabled(True)
+        except (OSError, ValueError, KeyError):
+            self.retry_zip.setEnabled(False)
 
     def load_review(self, directory):
         self.review.setRowCount(0)

@@ -1,10 +1,13 @@
+from html import escape
 import sys
 
+from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QLineEdit, QPushButton
 
 from app.components.file_browser import FileBrowser
 from app.components.file_table import FileTable
 from app.pages import Page
+from core.processing.job_state import DEFAULT_JOB_TEMP_DIR
 
 
 class InputPage(Page):
@@ -15,6 +18,8 @@ class InputPage(Page):
         self.project.setPlaceholderText("Ví dụ p132xx. Dùng khi không chọn template.")
         self.python = FileBrowser("Chọn Python xử lý", file_filter="Python (python.exe);;Mọi tệp (*)", initial=sys.executable)
         self.oda = FileBrowser("Tự tìm nếu bỏ trống", file_filter="Ứng dụng (*.exe)")
+        self.archive_temp_dir = FileBrowser("Để trống để dùng thư mục tạm mặc định")
+        self.archive_temp_dir.setToolTip("Các file giải nén được dọn sau khi xử lý archive.")
         self.tesseract = FileBrowser("Tự tìm nếu bỏ trống · dùng cho PDF scan", file_filter="Ứng dụng (*.exe)")
         self.tesseract_languages = QLineEdit("vie+eng")
         self.vlm = QCheckBox("Đánh giá OCR và mô tả ảnh bằng Ollama")
@@ -35,6 +40,13 @@ class InputPage(Page):
         form.addRow("Mã dự án khi quét", self.project)
         form.addRow("Python xử lý", self.python)
         form.addRow("ODA Converter", self.oda)
+        form.addRow("Thư mục giải nén tạm", self.archive_temp_dir)
+        default_url = escape(QUrl.fromLocalFile(str(DEFAULT_JOB_TEMP_DIR)).toString())
+        default_path = escape(str(DEFAULT_JOB_TEMP_DIR))
+        default_hint = QLabel(f'Để trống sẽ dùng thư mục tạm dưới <a href="{default_url}">{default_path}</a>.')
+        default_hint.setWordWrap(True)
+        default_hint.setOpenExternalLinks(True)
+        form.addRow("", default_hint)
         form.addRow("Thiết bị OCR", self.device)
         form.addRow("Tesseract (tùy chọn)", self.tesseract)
         form.addRow("Ngôn ngữ Tesseract", self.tesseract_languages)

@@ -12,6 +12,9 @@ from uuid import uuid4
 
 ERROR_STATES = {"FAILED", "MISSING", "AMBIGUOUS", "HASH_MISMATCH", "UNSUPPORTED"}
 
+# Sửa dòng này để đổi thư mục tạm mặc định của job, gồm cả giải nén ZIP.
+DEFAULT_JOB_TEMP_DIR = Path(__file__).resolve().parents[2] / "data" / "temp"
+
 # đặt tên thư mục đầu ra dựa trên thời gian bắt đầu, sử dụng múi giờ UTC+7.
 def output_folder_name(started):
     local = started.astimezone(timezone(timedelta(hours=7)))

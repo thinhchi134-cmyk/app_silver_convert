@@ -10,7 +10,7 @@ class FileBrowser(QWidget):
         self.file_filter = file_filter
         self.field = QLineEdit(initial)
         self.field.setPlaceholderText(hint)
-        button = QPushButton("Tải file…")
+        button = QPushButton("Tải file…" if file_filter else "Chọn thư mục…")
         button.clicked.connect(self.browse)
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)

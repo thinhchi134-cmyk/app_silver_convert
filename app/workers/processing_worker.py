@@ -39,7 +39,7 @@ class ProcessingWorker(QObject):
 
     def start(self, python, template, raw_root, output, device, oda, *,
               tesseract=None, languages="vie+eng", project=None,
-              vlm=False, vlm_model="", vlm_limit=30):
+              vlm=False, vlm_model="", vlm_limit=30, archive_temp_dir=None):
         args = [
             "-u", "-m", "core.processing.pipeline",
             "--raw-root", str(raw_root),
@@ -48,6 +48,8 @@ class ProcessingWorker(QObject):
         args.extend(["--template", str(template)] if template else ["--project", project])
         if oda:
             args.extend(["--oda-path", str(oda)])
+        if archive_temp_dir:
+            args.extend(["--archive-temp-dir", str(archive_temp_dir)])
         if tesseract:
             args.extend(["--tesseract-path", str(tesseract), "--tesseract-languages", languages])
         if vlm:
@@ -64,6 +66,15 @@ class ProcessingWorker(QObject):
         self.pending = ""
         self.abort_requested = False
         self.process.start(str(python), ["-u", "-m", "core.processing.pipeline", "--resume", "--output", str(output)])
+
+    def retry_zip(self, python, output, archive_temp_dir):
+        self.decoder.reset()
+        self.pending = ""
+        self.abort_requested = False
+        args = ["-u", "-m", "core.processing.pipeline", "--retry-partial-zip", "--output", str(output)]
+        if archive_temp_dir:
+            args.extend(["--archive-temp-dir", str(archive_temp_dir)])
+        self.process.start(str(python), args)
 
     def abort(self):
         pid = self.process.processId()

@@ -37,6 +37,7 @@ def run(argv):
     parser.add_argument("--recover", action="store_true", help="Classify and inspect unsupported formats")
     parser.add_argument("--auto-convert", action="store_true", help="Run experimental SVG/DWG adapters")
     parser.add_argument("--oda-path", type=Path)
+    parser.add_argument("--archive-temp-dir", type=Path)
     parser.add_argument("--index", action="store_true", help="Build a keyword index")
     parser.add_argument("--defer-handoff", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--pause-file", type=Path, help=argparse.SUPPRESS)
@@ -69,7 +70,9 @@ def run(argv):
     oda_args = ["--oda-path", args.oda_path] if args.oda_path else []
     pause_args = ["--pause-file", args.pause_file] if args.pause_file else []
     reuse_args = ["--reuse-base", args.reuse_base] if args.reuse_base else []
-    invoke("fill", ["--template", template, "--output", base, *raw_args, *ocr_args, *oda_args, *pause_args, *reuse_args])
+    archive_args = ["--archive-temp-dir", args.archive_temp_dir] if args.archive_temp_dir else []
+    invoke("fill", ["--template", template, "--output", base, *raw_args, *ocr_args, *oda_args,
+                    *archive_args, *pause_args, *reuse_args])
     if os.environ.get("SILVER_PROGRESS") == "1":
         print("SILVER_PROGRESS " + json.dumps({"event": "finalize_batch", "path": str(silver)}), flush=True)
 
