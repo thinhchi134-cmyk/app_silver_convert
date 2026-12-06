@@ -58,15 +58,31 @@ function uploadTime(value, line) {
 }
 
 function projectFolder(record, line) {
-  const parts = record.file_path.split(/[\\/]+/);
-  const root = parts.findIndex(part => part.toLowerCase() === '03_projects');
-  let folders = root === -1 ? [] : parts.slice(root + 1, -1);
-  if (root === -1 && rawRoot && win32.isAbsolute(record.file_path)) {
-    const relative = win32.relative(rawRoot, record.file_path);
+  const rootName = rawRoot ? win32.basename(rawRoot) : '';
+  const filePath = record.file_path;
+  let folders = [];
+  if (!win32.isAbsolute(filePath) && !win32.parse(filePath).root) {
+    const parts = filePath.split(/[\\/]+/).filter(part => part && part !== '.');
+    if (!parts.includes('..')) folders = parts.slice(0, -1);
+  } else if (rawRoot) {
+    const relative = win32.relative(rawRoot, filePath);
     if (relative && !win32.isAbsolute(relative) && !relative.split('\\').includes('..')) {
       folders = relative.split('\\').slice(0, -1);
-      if (!folders.length) folders = [win32.basename(rawRoot) || 'nguon'];
+      if (!folders.length) folders = [rootName || 'nguon'];
+    } else if (rootName) {
+      // A historical template may reference a different drive or SMB share.
+      const parts = filePath.slice(win32.parse(filePath).root.length).split(/[\\/]+/);
+      const parents = parts.slice(0, -1);
+      const matches = parents.flatMap((name, index) =>
+        name.toLowerCase() === rootName.toLowerCase() ? [index] : []);
+      if (matches.length === 1 && !parents.includes('..')) {
+        folders = parents.slice(matches[0] + 1);
+        if (!folders.length) folders = [rootName];
+      }
     }
+  }
+  if (!folders.length && rootName && !win32.parse(filePath).root && !/[\\/]/.test(filePath)) {
+    folders = [rootName];
   }
   const project = record.project_code ?? (folders[0]?.toLowerCase() === '_inbox_to-code'
     ? folders.slice(0, 2).join('/') : folders[0]);

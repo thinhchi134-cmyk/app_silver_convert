@@ -15,18 +15,6 @@ def records(path):
                 except json.JSONDecodeError as e: raise ValueError(f'Line {n}: {e}')
 #put (fp, value) ghi một bản ghi JSON vào file, đảm bảo không có ký tự ASCII không hợp lệ và thêm dòng mới.
 def put(fp, value): fp.write(json.dumps(value, ensure_ascii=False, default=str) + '\n')
-# hàm tìm file gốc của bản ghi, ưu tiên source_path, nếu không có thì dùng file_path, nếu không có thì trả về None.
-#  Nếu file không tồn tại, thử tìm trong thư mục raw_root/03_projects/... và trả về đường dẫn nếu tồn tại.
-def source_of(row, root):
-    p = Path(row.get('source_path') or row.get('file_path') or '')
-    if p.is_file(): return p
-    s = str(p).replace('\\','/')
-    parts = s.split('/')
-    ids = [i for i,v in enumerate(parts) if v.lower() == '03_projects']
-    if ids:
-        cand = root.joinpath(*parts[ids[-1]+1:])
-        if cand.is_file(): return cand
-    return None
 # tìm ODA File Converter trên hệ thống, nếu có spec thì kiểm tra file đó, nếu không thì tìm trong PATH và các thư mục cài đặt ODA.
 def find_oda(spec=None):
     if spec:
@@ -94,6 +82,8 @@ def dwg_convert(src, output, oda, version='ACAD2018', timeout=180):
         return {'oda_exit_code':cp.returncode,'dxf_bytes':output.stat().st_size}
 
 def main(argv=None):
+    from core.source.local_client import file_index, resolve_file
+
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--enrichment',type=Path,required=True)
     p.add_argument('--raw-root',type=Path,required=True)
@@ -102,12 +92,15 @@ def main(argv=None):
     p.add_argument('--max-side',type=int,default=1024)
     p.add_argument('--timeout',type=int,default=180)
     a=p.parse_args(argv)
+    a.raw_root = a.raw_root.resolve()
     if not a.enrichment.is_file(): p.error('enrichment JSONL not found')
     if not a.raw_root.is_dir(): p.error('raw-root folder not found')
+    if a.out.resolve().is_relative_to(a.raw_root): p.error('Output must be outside raw-root')
     if a.out.exists(): p.error('Output exists; use a NEW --out folder (never overwrite)')
     if not (256<=a.max_side<=2048): p.error('--max-side must be 256..2048')
     oda=find_oda(a.oda_path)
     entries=[r for r in records(a.enrichment) if (r.get('extension') or Path(r.get('file_name','')).suffix).lower() in ('.svg','.dwg')]
+    indexes = file_index(a.raw_root) if entries else None
     a.out.mkdir(parents=True)
     for sub in ('previews','converted_dxf'): (a.out/sub).mkdir()
     counter=collections.Counter()
@@ -115,10 +108,11 @@ def main(argv=None):
         for row in entries:
             uid=str(row.get('document_id') or hashlib.sha256(row['file_name'].encode()).hexdigest()[:20])
             ext=(row.get('extension') or Path(row.get('file_name','')).suffix).lower()
-            src=source_of(row,a.raw_root)
+            src, problem = resolve_file(row, a.raw_root, *indexes)
             rec={'document_id':uid,'version_id':row.get('version_id'),'file_name':row.get('file_name'),'extension':ext,'source_path':str(src) if src else row.get('source_path'),'status':'PENDING','metadata':{},'error':None,'tool_version':VERSION}
             try:
-                if not src: rec['status']='MISSING'
+                if not src:
+                    rec.update(status='AMBIGUOUS' if problem.startswith('ambiguous') else 'MISSING', error=problem)
                 elif ext=='.svg':
                     target=a.out/'previews'/f'{uid}.png'
                     meta,content,preview,status,error=svg_extract(src,target,a.max_side)

@@ -30,19 +30,6 @@ def safe_member(name):
     p=PurePosixPath(name)
     if not name or name.startswith('/') or '\x00' in name or any(part in ('..','') for part in p.parts) or re.match(r'^[A-Za-z]:',name): return None
     return '/'.join(p.parts)
-def resolve_source(row, raw_root):
-    src=Path(row.get('source_path',''))
-    if src.is_file(): return src
-    # Keep nested path beneath 03_PROJECTS, if present in Windows path in JSONL
-    original=str(row.get('source_path','')).replace('\\','/')
-    parts=original.split('/')
-    matches=[i for i,p in enumerate(parts) if p.casefold()=='03_projects']
-    if matches:
-        relative=Path(*parts[matches[-1]+1:])
-        candidate=raw_root/relative
-        if candidate.is_file(): return candidate
-    return None
-
 def safe_image_preview(source, destination, max_side):
     from PIL import Image
     with Image.open(source) as im:
@@ -153,6 +140,8 @@ def archive_external_listing(source):
     return paths
 
 def main(argv=None):
+    from core.source.local_client import file_index, resolve_file
+
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--enrichment',type=Path,required=True,help='unsupported_enrichment.jsonl')
     p.add_argument('--raw-root',type=Path,required=True)
@@ -164,15 +153,19 @@ def main(argv=None):
     p.add_argument('--max-child-mb',type=int,default=200)
     p.add_argument('--expand-zip',action='store_true',help='Only ZIP is extracted. No automatic RAR/7Z expansion.')
     a=p.parse_args(argv)
+    a.raw_root = a.raw_root.resolve()
     if not a.enrichment.is_file() or not a.raw_root.is_dir(): p.error('Input enrichment JSONL or raw-root not found')
+    if a.out.resolve().is_relative_to(a.raw_root): p.error('Output must be outside raw-root')
     if a.out.exists(): p.error('Output exists. Choose a NEW --out folder')
     if not 128<=a.max_side<=2048: p.error('--max-side must be 128..2048')
     rows=list(load_rows(a.enrichment)); a.out.mkdir(parents=True)
+    indexes = file_index(a.raw_root) if rows else None
     (a.out/'previews').mkdir(); (a.out/'archive_children').mkdir()
     statuses=collections.Counter()
     with (a.out/'recovery_v2.jsonl').open('w',encoding='utf-8') as outf, (a.out/'text_chunks.jsonl').open('w',encoding='utf-8') as txtf, (a.out/'preview_manifest.jsonl').open('w',encoding='utf-8') as prevf, (a.out/'archive_children.jsonl').open('w',encoding='utf-8') as childf:
         for row in rows:
-            asset=row['document_id'];name=row.get('file_name','');ext=row.get('extension',Path(name).suffix.lower());source=resolve_source(row,a.raw_root)
+            asset=row['document_id'];name=row.get('file_name','');ext=row.get('extension',Path(name).suffix.lower())
+            source, problem = resolve_file(row, a.raw_root, *indexes)
             rec={'document_id':asset,'version_id':row.get('version_id'),'file_name':name,'extension':ext,'source_status':row.get('source_status'),'parser_version':TOOL_VERSION,'source_path':str(source) if source else row.get('source_path'),'result':'PENDING','warnings':[],'metadata':{}}
             def write_text(content,where='file',page=None):
                 if not content or not content.strip():return
@@ -182,7 +175,8 @@ def main(argv=None):
             if not isinstance(asset, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', asset):
                 rec['result']='ERROR';rec['warnings'].append('Invalid document_id for a derived path')
             elif not source:
-                rec['result']='MISSING_RAW'
+                rec['result'] = 'AMBIGUOUS' if problem.startswith('ambiguous') else 'MISSING_RAW'
+                rec['warnings'].append(problem)
             else:
                 try:
                     d=a.out/'previews'/asset;d.mkdir(exist_ok=True)

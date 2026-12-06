@@ -106,8 +106,10 @@ def main(argv=None):
             total+=1; ext=extension(r); by_ext[ext or '(none)']+=1
             if indexes is None:
                 indexes = file_index(root)
-            path, _ = resolve_file(r, root, *indexes)
-            if path is None: result={'status':'MISSING','reason':'Unable to resolve source file'}
+            path, problem = resolve_file(r, root, *indexes)
+            if path is None:
+                result = {'status': 'AMBIGUOUS' if problem.startswith('ambiguous') else 'MISSING',
+                          'reason': problem}
             elif path.stat().st_size>MAX_FILE_BYTES: result={'status':'NEEDS_REVIEW','reason':'Source file exceeds safety threshold'}
             else:
                 try:
