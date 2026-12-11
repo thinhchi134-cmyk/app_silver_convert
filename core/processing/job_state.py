@@ -22,9 +22,16 @@ def output_folder_name(started):
 
 # tạo môi trường tạm thời cho job, đặt các biến môi trường TMPDIR, TEMP, TMP và PADDLE_PDX_CACHE_HOME. Khi thoát khỏi ngữ cảnh, khôi phục các biến môi trường trước đó.
 @contextmanager
-def job_environment(scratch, cache):
+def job_environment(scratch, cache, *, cad_images=None, raw_root=None, ifc_elements=None,
+                    cad_unicode_debug=None):
     values = {"TMPDIR": scratch, "TEMP": scratch, "TMP": scratch}
     values["PADDLE_PDX_CACHE_HOME"] = os.environ.get("PADDLE_PDX_CACHE_HOME") or str(cache / "paddlex")
+    if cad_images is not None:
+        values.update(SILVER_CAD_IMAGES=str(cad_images), SILVER_CAD_SOURCE=str(raw_root))
+    if ifc_elements is not None:
+        values.update(SILVER_IFC_ELEMENTS=str(ifc_elements), SILVER_IFC_SOURCE=str(raw_root))
+    if cad_unicode_debug is not None:
+        values["SILVER_CAD_UNICODE_DEBUG_DIR"] = str(cad_unicode_debug)
     previous = {name: os.environ.get(name) for name in values}
     os.environ.update(values)
     try:

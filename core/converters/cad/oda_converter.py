@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse, collections, hashlib, json, os, re, shutil, subprocess, tempfile
 from pathlib import Path
 
+from core.converters.cad.cad_preview import export_preview
+
 VERSION = 'silver-auto-converter-1.0'
 # TẠO ra các bản vẽ DXF từ DWG và trích xuất dữ liệu từ SVG/DXF, lưu kết quả vào thư mục đầu ra. Ghi nhật ký kết quả vào file JSONL và tóm tắt vào summary.json.
 def records(path):
@@ -52,20 +54,154 @@ def svg_extract(src, target, max_side):
     return metadata,'\n'.join(texts[:250]),target,'RECOVERED' if repaired else 'SUCCESS',''
 # trich xuất dữ liệu từ file DXF, trả về metadata và các cụm chữ OCR. 
 # Giới hạn số lượng thực thể DXF tối đa 2 triệu, số lượng block tối đa 5000, và tổng số ký tự chữ OCR tối đa 300000.
-def dxf_extract(path):
+def _legacy_encoding_hint(style_name, font, bigfont=''):
+    """Return an encoding only when the style/font name makes it explicit."""
+    font_key = Path(str(font).replace('\\', '/')).name.casefold()
+    bigfont_key = Path(str(bigfont).replace('\\', '/')).name.casefold()
+    style_key = str(style_name).casefold()
+    # These exact CAD font filenames are documented/listed as TCVN3 fonts.
+    # Handle them before the broad "vni" substring rule: VN_VNI.SHX is
+    # misleadingly named and must not be treated as VNI-Windows by name alone.
+    if font_key in {'vhavan.ttf', 'vhhels.ttf', 'vn_vni.shx'}:
+        return 'tcvn3'
+    if bigfont_key in {'vhavan.ttf', 'vhhels.ttf', 'vn_vni.shx'}:
+        return 'tcvn3'
+    if 'vni' in font_key or 'vni' in bigfont_key or 'vni' in style_key:
+        return 'vni'
+    if ('tcvn' in font_key or 'vntime' in font_key or font_key.startswith('.vn')
+            or 'tcvn' in bigfont_key or 'vntime' in bigfont_key or bigfont_key.startswith('.vn')
+            or 'tcvn' in style_key or 'vntime' in style_key or style_key.startswith('.vn')):
+        return 'tcvn3'
+    return None
+
+
+def _font_file(font, drawing_dir):
+    """Find a referenced CAD font without scanning unrelated network folders."""
+    value = str(font or '').strip()
+    if not value:
+        return None
+    candidate = Path(value)
+    roots = [drawing_dir]
+    roots.extend(Path(item) for item in os.environ.get('SILVER_CAD_FONT_DIRS', '').split(os.pathsep) if item.strip())
+    windows = os.environ.get('WINDIR')
+    if windows:
+        roots.append(Path(windows) / 'Fonts')
+    candidates = [candidate] if candidate.is_absolute() else [root / candidate for root in roots]
+    # Many DXF style records store just a basename even when the font is installed.
+    candidates.extend(root / candidate.name for root in roots if candidate.name)
+    for item in candidates:
+        try:
+            if item.is_file():
+                return item.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def dxf_extract(path, *, include_entity_handles=False):
     import ezdxf
     doc=ezdxf.readfile(str(path))
-    counts=collections.Counter();labels=[]; blocks=[]
+    counts=collections.Counter();labels=[]; blocks=[]; used_styles=set(); segments=[]
+    proxy_entity_count = 0
+    proxy_graphics_count = 0
+    total_text_chars = 0
     msp=doc.modelspace()
+
+    style_table = {str(style.dxf.name): style for style in doc.styles}
+
+    def add_text(value, style_name, layer, entity_type, handle=None):
+        nonlocal total_text_chars
+        value = str(value or '').strip()
+        if not value or total_text_chars >= 300000:
+            return
+        value = value[:300000 - total_text_chars]
+        total_text_chars += len(value)
+        style_name = str(style_name or 'Standard')
+        used_styles.add(style_name)
+        style = style_table.get(style_name)
+        font = str(style.dxf.get('font', '') if style else '')
+        # Preserve drawing order. Combine neighboring labels only when their
+        # style/font/layer match and the Silver chunk size remains manageable.
+        bigfont = str(style.dxf.get('bigfont', '') if style else '')
+        key = (style_name, font, bigfont, str(layer or ''), entity_type)
+        if segments and segments[-1]['_key'] == key and len(segments[-1]['content']) + len(value) + 1 <= 1000:
+            segments[-1]['content'] += '\n' + value
+            segments[-1]['entity_count'] += 1
+            segments[-1]['_handles'].append(str(handle or ''))
+            segments[-1]['_parts'].append(value)
+            return
+        segments.append({
+            '_key': key, 'content': value, 'style': style_name, 'font': font, 'bigfont': bigfont,
+            'legacy_encoding': _legacy_encoding_hint(style_name, font, bigfont),
+            'font_kind': Path(font.replace('\\', '/')).suffix.lower().lstrip('.') or 'unspecified',
+            'font_file': str(found) if (found := _font_file(font, Path(path).parent)) else None,
+            'bigfont_file': str(big_found) if (big_found := _font_file(bigfont, Path(path).parent)) else None,
+            'font_available': bool(found), 'bigfont_available': bool(big_found),
+            'layer': str(layer or ''), 'entity_type': entity_type, 'entity_count': 1,
+            '_handles': [str(handle or '')], '_parts': [value],
+        })
+
     for i,ent in enumerate(msp):
         if i>=2000000: raise ValueError('DXF too many entities; capped at 2,000,000')
         typ=ent.dxftype();counts[typ]+=1
-        if typ=='TEXT': labels.append(ent.dxf.get('text',''))
-        elif typ=='MTEXT': labels.append(ent.plain_text())
+        if typ.upper().startswith('ACAD_PROXY'):
+            proxy_entity_count += 1
+            if getattr(ent, 'proxy_graphic', b''):
+                proxy_graphics_count += 1
+        if typ=='TEXT':
+            value = ent.dxf.get('text','')
+            labels.append(value)
+            add_text(value, ent.dxf.get('style','Standard'), ent.dxf.get('layer',''), typ, ent.dxf.get('handle'))
+        elif typ=='MTEXT':
+            value = ent.plain_text()
+            labels.append(value)
+            add_text(value, ent.dxf.get('style','Standard'), ent.dxf.get('layer',''), typ, ent.dxf.get('handle'))
         elif typ=='INSERT':
             name=ent.dxf.get('name','');blocks.append(name)
-            for att in ent.attribs: labels.append(att.dxf.get('text',''))
-    meta={'layers':[l.dxf.name for l in doc.layers], 'entity_counts':dict(counts), 'block_names':sorted(set(blocks))[:5000], 'total_entities':sum(counts.values())}
+            for att in ent.attribs:
+                value = att.dxf.get('text','')
+                labels.append(value)
+                add_text(value, att.dxf.get('style','Standard'), att.dxf.get('layer',''), 'ATTRIB', att.dxf.get('handle'))
+
+    text_styles=[]
+    # Inventory every style declared in the converted DXF, including styles
+    # not referenced by visible model-space text.
+    for style_name, style in sorted(style_table.items(), key=lambda item: item[0].casefold()):
+        font = str(style.dxf.get('font','') if style else '')
+        bigfont = str(style.dxf.get('bigfont','') if style else '')
+        found = _font_file(font, Path(path).parent)
+        big_found = _font_file(bigfont, Path(path).parent)
+        text_styles.append({
+            'style': style_name, 'font': font,
+            'bigfont': bigfont,
+            'font_kind': Path(font.replace('\\', '/')).suffix.lower().lstrip('.') or 'unspecified',
+            'legacy_encoding': _legacy_encoding_hint(style_name, font, bigfont),
+            'font_file': str(found) if found else None,
+            'bigfont_file': str(big_found) if big_found else None,
+            'font_available': bool(found), 'bigfont_available': bool(big_found),
+            'used_in_modelspace': style_name in used_styles,
+        })
+    encodings={item['legacy_encoding'] for item in text_styles if item['legacy_encoding']}
+    all_styles_verified=bool(text_styles) and all(item['legacy_encoding'] for item in text_styles)
+    meta_font_summary = {
+        'style_count': len(text_styles),
+        'font_reference_count': len({item['font'].casefold() for item in text_styles if item['font']}),
+        'font_files_found': sum(bool(item['font_file']) for item in text_styles),
+        'bigfont_files_found': sum(bool(item['bigfont_file']) for item in text_styles),
+        'encoding_hint_counts': dict(collections.Counter(
+            item['legacy_encoding'] for item in text_styles if item['legacy_encoding']
+        )),
+    }
+    # Keep per-style/layer text in original entity order so downstream mapping
+    # can apply only the encoding associated with that text.
+    for segment in segments:
+        segment.pop('_key', None)
+        if not include_entity_handles:
+            segment.pop('_handles', None)
+            segment.pop('_parts', None)
+    meta={'layers':[l.dxf.name for l in doc.layers], 'entity_counts':dict(counts), 'block_names':sorted(set(blocks))[:5000], 'total_entities':sum(counts.values()), 'proxy_entity_count':proxy_entity_count, 'proxy_graphics_count':proxy_graphics_count, 'text_styles':text_styles, 'font_summary':meta_font_summary, 'text_segments':segments}
+    if all_styles_verified and len(encodings)==1:
+        meta['verified_encoding']=next(iter(encodings))
     return meta,'\n'.join(filter(None,labels))[:300000]
 # chuyển đổi file DWG sang DXF sử dụng ODA File Converter.
 def dwg_convert(src, output, oda, version='ACAD2018', timeout=180):
@@ -79,7 +215,125 @@ def dwg_convert(src, output, oda, version='ACAD2018', timeout=180):
         if not produced.is_file() or produced.stat().st_size==0:
             raise RuntimeError(f'ODA did not produce DXF (exit={cp.returncode}): {(cp.stderr or cp.stdout)[-450:]}')
         shutil.copy2(produced,output)
-        return {'oda_exit_code':cp.returncode,'dxf_bytes':output.stat().st_size}
+        conversion = {'oda_exit_code':cp.returncode,'dxf_bytes':output.stat().st_size}
+        preview = export_preview(src, output)
+        if preview:
+            conversion.update(preview)
+        return conversion
+
+
+def read_dwg_modelspace(path, oda_path=None, *, temp_dir=None):
+    oda = find_oda(oda_path)
+    if not oda:
+        return [], None, "Không tìm thấy ODA File Converter để đọc bản vẽ DWG.", "UNSUPPORTED", False
+    with tempfile.TemporaryDirectory(prefix="silver_dwg_text_", dir=temp_dir) as directory:
+        drawing = Path(directory) / "drawing.dxf"
+        conversion = dwg_convert(path, drawing, oda)
+        chunks, pages, detail, status, complete = read_dxf_modelspace(
+            drawing, source_format="DWG", source_name=str(Path(path).resolve()),
+        )
+        if conversion.get("preview_path"):
+            detail = f"{detail} Ảnh xem trước: {conversion['preview_path']}"
+        if conversion.get("proxy_preview_path"):
+            detail += f" Proxy graphics preview: {conversion['proxy_preview_path']}"
+        return chunks, pages, detail, status, complete
+
+
+def _unicode_debug_copy(path, source_name):
+    """Create sidecar diagnostics and a Unicode DXF only when proxy-safe."""
+    debug_root = os.environ.get("SILVER_CAD_UNICODE_DEBUG_DIR")
+    if not debug_root:
+        return None
+    from core.converters.cad.cad_unicode_copy import make_unicode_copy
+
+    source_identity = str(source_name or path)
+    source_name = Path(source_identity).name
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(source_name).stem).strip("-._") or "drawing"
+    identity = hashlib.sha256(source_identity.casefold().encode("utf-8")).hexdigest()[:10]
+    return make_unicode_copy(
+        Path(path), Path(debug_root),
+        allow_unresolved=("B\u00a3N TRONG", "B\u00a3N ngo\u00e0i"),
+        output_stem=f"{safe_name[:80]}-{identity}",
+    )
+
+
+def read_dxf_modelspace(path, *, source_format="DXF", source_name=None):
+    source_path = Path(path)
+    unicode_summary = None
+    try:
+        unicode_summary = _unicode_debug_copy(source_path, source_name or path)
+    except Exception as error:
+        # Debug conversion is additive: a failure must not discard normal CAD extraction.
+        unicode_summary = {"error": f"{type(error).__name__}: {error}"}
+
+    # Read inventory and text from the original DXF. A Unicode rewrite may omit
+    # proxy/custom entities that ezdxf cannot round-trip.
+    metadata, text = dxf_extract(source_path, include_entity_handles=True)
+    unicode_by_handle = {}
+    audit_path = (unicode_summary or {}).get("files", {}).get("jsonl")
+    if audit_path:
+        try:
+            with Path(audit_path).open(encoding="utf-8") as audit_stream:
+                for line in audit_stream:
+                    if not line.strip():
+                        continue
+                    item = json.loads(line)
+                    if item.get("changed") and item.get("handle"):
+                        unicode_by_handle[item["handle"]] = item.get(
+                            "unicode_display_text", item.get("unicode_text", "")
+                        )
+        except (OSError, ValueError, TypeError):
+            unicode_by_handle = {}
+
+    for segment in metadata.get("text_segments", []):
+        handles = segment.get("_handles", [])
+        parts = segment.get("_parts", [segment.get("content", "")])
+        converted_parts = [unicode_by_handle.get(handle, part) for handle, part in zip(handles, parts)]
+        if converted_parts:
+            segment["content"] = "\n".join(converted_parts)
+        segment.pop("_handles", None)
+        segment.pop("_parts", None)
+
+    detail = (
+        f"{source_format} Model Space: {metadata['total_entities']:,} entities, "
+        f"{len(metadata['layers']):,} layers, {len(metadata['block_names']):,} block names."
+    )
+    if metadata.get("proxy_entity_count"):
+        detail += (
+            f" Proxy entities: {metadata['proxy_entity_count']}; "
+            f"cached proxy graphics: {metadata.get('proxy_graphics_count', 0)}."
+        )
+    if unicode_summary:
+        if unicode_summary.get("debug_dxf"):
+            detail += f" Unicode/debug DXF: {unicode_summary['debug_dxf']}"
+        elif unicode_summary.get("proxy_object_count"):
+            detail += (
+                f" Preserved {unicode_summary['proxy_object_count']} ACAD_PROXY_OBJECT(s); "
+                "read Silver text from the source DXF and Unicode sidecar."
+            )
+        else:
+            detail += f" Unicode debug conversion failed; source text retained: {unicode_summary.get('error', 'unknown error')}"
+
+    chunks = []
+    for segment in metadata.get("text_segments", []):
+        provenance = {
+            "stage": "cad_dxf",
+            "cad_font": {key: segment.get(key) for key in (
+                "style", "font", "bigfont", "font_kind", "font_file", "bigfont_file",
+                "font_available", "bigfont_available",
+                "legacy_encoding", "layer", "entity_type", "entity_count",
+            )},
+        }
+        if segment.get("legacy_encoding"):
+            provenance["verified_encoding"] = segment["legacy_encoding"]
+        chunks.append({
+            "content": segment["content"],
+            "section_title": f"Drawing text | {segment.get('style')} | {segment.get('font') or 'font unspecified'}",
+            "page_number": None,
+            "provenance": provenance,
+        })
+    return chunks, None, detail, "PARTIAL" if chunks else "METADATA_ONLY", False
+
 
 def main(argv=None):
     from core.source.local_client import file_index, resolve_file
@@ -124,8 +378,41 @@ def main(argv=None):
                     dxf=a.out/'converted_dxf'/f'{uid}.dxf'
                     conv=dwg_convert(src,dxf,oda,timeout=a.timeout)
                     meta,content=dxf_extract(dxf)
-                    rec.update(status='SUCCESS',metadata={**meta,**conv},converted_path=str(dxf))
-                    if content: put(txt,{'document_id':uid,'version_id':row.get('version_id'),'chunk_id':f'{uid}:dxf:text','content':content,'source_path':str(src),'locator':'dxf'})
+                    # text_segments carry extracted text separately to avoid
+                    # duplicating large content inside results.jsonl metadata.
+                    compact_meta = {key: value for key, value in meta.items() if key != 'text_segments'}
+                    rec.update(status='SUCCESS',metadata={**compact_meta,**conv},converted_path=str(dxf))
+                    if conv.get("preview_path"):
+                        put(previews, {
+                            "document_id": uid, "version_id": row.get("version_id"),
+                            "preview_path": conv["preview_path"], "source_path": str(src), "kind": "dwg",
+                        })
+                    if conv.get("proxy_preview_path"):
+                        put(previews, {
+                            "document_id": uid, "version_id": row.get("version_id"),
+                            "preview_path": conv["proxy_preview_path"], "source_path": str(src),
+                            "kind": "dwg-proxy-graphics",
+                            "proxy_entity_count": conv.get("proxy_entity_count", 0),
+                            "proxy_graphics_rendered": conv.get("proxy_graphics_rendered", 0),
+                        })
+                    for index, segment in enumerate(meta.get('text_segments', []), 1):
+                        if not segment.get('content'):
+                            continue
+                        font_info = {key: segment.get(key) for key in (
+                            'style', 'font', 'bigfont', 'font_kind', 'font_file', 'bigfont_file',
+                            'font_available', 'bigfont_available',
+                            'legacy_encoding', 'layer', 'entity_type', 'entity_count',
+                        )}
+                        item = {
+                            'document_id':uid,'version_id':row.get('version_id'),
+                            'chunk_id':f'{uid}:dxf:text:{index:06d}','content':segment['content'],
+                            'source_path':str(src),
+                            'locator':f"dxf · style={segment.get('style')} · font={segment.get('font') or 'unspecified'}",
+                            'cad_font':font_info,
+                        }
+                        if segment.get('legacy_encoding'):
+                            item['verified_encoding'] = segment['legacy_encoding']
+                        put(txt, item)
             except Exception as exc:
                 rec.update(status='ERROR',error=f'{type(exc).__name__}: {str(exc)[:500]}')
             counter[rec['status']]+=1

@@ -17,10 +17,10 @@ class OllamaClient:
             raise ValueError("Chọn model Ollama chạy cục bộ.")
         self.model = model
         self.opener = build_opener(ProxyHandler({}), LocalOnly())
-
+        # Kiểm tra model local và khả năng của nó.
     def request(self, path, payload=None, timeout=10):
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        request = Request("http://127.0.0.1:11434" + path, data=data, headers={"Content-Type": "application/json"})
+        request = Request("http://127.0.0.1:11434" + path, data=data, headers={"Content-Type": "application/json"})# up lên server Ollama local trên máy hiện tại.
         with self.opener.open(request, timeout=timeout) as response:
             return json.load(response)
 

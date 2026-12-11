@@ -11,6 +11,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 import zipfile
 
+from core.source.exclusions import excluded_path
+
 
 
 LEGACY_OFFICE = {".doc": ".docx", ".xls": ".xlsx", ".ppt": ".pptx"}
@@ -67,6 +69,15 @@ def members(archive, extension):
 def open_archive(path, extension):
     if extension == ".rar":
         import rarfile
+
+        if os.name == "nt" and not shutil.which(rarfile.UNRAR_TOOL):
+            for directory in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+                base = os.environ.get(directory)
+                if base:
+                    unrar = Path(base) / "WinRAR" / "UnRAR.exe"
+                    if unrar.is_file():
+                        rarfile.UNRAR_TOOL = str(unrar)
+                        break
         return rarfile.RarFile(path)
     if extension == ".7z":
         import py7zr
@@ -125,6 +136,18 @@ def unpack_7z(archive, selected, root):
             writer.stream.close()
 
 # Trích xuất nội dung của một tệp thành viên đã giải nén.
+def _table_row_content(row):
+    """Render only populated table cells, without noisy empty-column markers."""
+    values = []
+    for cell in row:
+        if cell is None:
+            continue
+        value = str(cell).strip()
+        if value:
+            values.append(value)
+    return "; ".join(values)
+
+
 def read_zip_text(source, suffix):
     chunks = []
     with io.TextIOWrapper(source, encoding="utf-8-sig", errors="replace",
@@ -137,8 +160,9 @@ def read_zip_text(source, suffix):
             except csv.Error:
                 dialect = csv.excel_tab if suffix == ".tsv" else csv.excel
             for row in csv.reader(stream, dialect):
-                if any(cell.strip() for cell in row):
-                    chunks.append({"content": " | ".join(row), "section_title": "Table data",
+                content = _table_row_content(row)
+                if content:
+                    chunks.append({"content": content, "section_title": "Table data",
                                    "page_number": None})
         else:
             while block := stream.read(64 * 1024):
@@ -153,11 +177,13 @@ def read_archive_member(path, ocr, extract, *, oda_path=None):
     suffix = path.suffix.lower()
     if suffix in {".csv", ".tsv", ".xlsx", ".xlsm"}:
         def table_chunks(rows, section):
-            return [
-                {"content": " | ".join("" if cell is None else str(cell) for cell in row),
-                 "section_title": section, "page_number": None}
-                for row in rows if any(cell is not None and str(cell).strip() for cell in row)
-            ]
+            chunks = []
+            for row in rows:
+                content = _table_row_content(row)
+                if content:
+                    chunks.append({"content": content, "section_title": section,
+                                   "page_number": None})
+            return chunks
 
         if suffix in {".csv", ".tsv"}:
             with path.open(encoding="utf-8-sig", errors="replace", newline="") as source:
@@ -223,7 +249,7 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
     with TemporaryDirectory(prefix="silver_archive_", dir=archive_temp_dir) as directory, \
             open_archive(path, extension) as archive:
         root = Path(directory).resolve()
-        entries = members(archive, extension)
+        entries = [entry for entry in members(archive, extension) if not excluded_path(entry[0])]
         known_archives = archive_progress["archives"] if archive_progress is not None else None
         known_files = archive_progress["files"] if archive_progress is not None else None
         if known_archives is not None:

@@ -3,7 +3,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QHeaderView, QTabWidget, QTableWidget, QTableWidgetItem
+from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QPushButton, QHeaderView, QTabWidget, QTableWidget, QTableWidgetItem
 
 from app.components.file_browser import FileBrowser
 from app.pages import Page
@@ -14,7 +14,27 @@ class ExportPage(Page):
         super().__init__("Xuất kết quả")
         self.output = None
         self.destination = FileBrowser("Chọn nơi lưu các lần chạy", initial=str(root / "data" / "output"))
-        self.form().addRow("Thư mục kết quả", self.destination)
+        form = self.form()
+        form.addRow("Thư mục kết quả", self.destination)
+        self.export_cad_images = QCheckBox("Xuất ảnh CAD và ảnh proxy riêng nếu có")
+        self.export_cad_images.setToolTip(
+            "Tạo ảnh xem toàn bản vẽ và thêm ảnh .proxy-only.png khi DXF có proxy graphics đã lưu."
+        )
+        self.cad_images_destination = FileBrowser("Chọn nơi lưu ảnh CAD")
+        self.cad_images_destination.setEnabled(False)
+        self.export_cad_images.toggled.connect(self.cad_images_destination.setEnabled)
+        form.addRow(self.export_cad_images)
+        self.cad_images_status = QLabel(
+            "Ảnh proxy chỉ có thể xuất khi bản vẽ chứa proxy graphics đã lưu; không thay đổi DWG gốc."
+        )
+        self.cad_images_status.setWordWrap(True)
+        form.addRow(self.cad_images_status)
+        self.cad_unicode_debug = QCheckBox("Chuy\u1ec3n text CAD sang Unicode; l\u01b0u DXF n\u1ebfu an to\u00e0n v\u00e0 c\u00e1c file debug")
+        self.cad_unicode_debug.setToolTip("B\u1ea3n v\u1ebd g\u1ed1c lu\u00f4n \u0111\u01b0\u1ee3c gi\u1eef. N\u1ebfu c\u00f3 proxy, app kh\u00f4ng ghi l\u1ea1i DXF; ch\u1ec9 l\u01b0u sidecar v\u00e0 tr\u00edch text t\u1eeb ngu\u1ed3n.")
+        form.addRow(self.cad_unicode_debug)
+        form.addRow("Thư mục ảnh CAD", self.cad_images_destination)
+        self.export_ifc_elements = QCheckBox("Xuất tọa độ cấu kiện IFC")
+        form.addRow(self.export_ifc_elements)
         self.status = QLabel("Kết quả upload_ready sẽ xuất hiện sau khi job hoàn tất.")
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
@@ -43,6 +63,9 @@ class ExportPage(Page):
         self.open_button = QPushButton("Mở kết quả")
         self.open_button.setEnabled(False)
         self.open_button.clicked.connect(self.open_result)
+        self.open_cad_images = QPushButton("Mở ảnh CAD / proxy")
+        self.open_cad_images.setEnabled(False)
+        self.open_cad_images.clicked.connect(self.open_cad_images_folder)
         self.retry_zip = QPushButton("Xử lý tiếp ZIP")
         self.retry_zip.setEnabled(False)
         self.retry_zip.clicked.connect(retry_zip)
@@ -51,6 +74,7 @@ class ExportPage(Page):
         actions.addWidget(back)
         actions.addStretch()
         actions.addWidget(self.open_errors)
+        actions.addWidget(self.open_cad_images)
         actions.addWidget(self.open_button)
         actions.addWidget(select_job)
         actions.addWidget(self.retry_zip)
@@ -60,8 +84,34 @@ class ExportPage(Page):
         self.output = directory
         self.status.setText(message)
         self.open_button.setEnabled(directory is not None and directory.is_dir())
+        self.load_cad_images_location(directory)
         self.load_review(directory)
         self.load_zip_review(directory)
+
+    def load_cad_images_location(self, directory):
+        self.cad_images_path = None
+        self.open_cad_images.setEnabled(False)
+        location_file = directory / "cad_images_location.json" if directory else None
+        if not location_file or not location_file.is_file():
+            self.cad_images_status.setText(
+                "Ảnh CAD/proxy chưa được bật cho job này hoặc chưa có thư mục ảnh."
+            )
+            return
+        try:
+            location = json.loads(location_file.read_text(encoding="utf-8"))
+            path = Path(location["path"])
+            if path.is_dir():
+                self.cad_images_path = path
+                self.open_cad_images.setEnabled(True)
+                self.cad_images_status.setText(
+                    f"Ảnh CAD và proxy (nếu có) được lưu tại: {path}"
+                )
+        except (OSError, ValueError, KeyError, TypeError):
+            self.cad_images_status.setText("Không đọc được đường dẫn thư mục ảnh CAD/proxy.")
+
+    def open_cad_images_folder(self):
+        if self.cad_images_path and self.cad_images_path.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.cad_images_path)))
 
     def load_zip_review(self, directory):
         self.zip_review.setRowCount(0)

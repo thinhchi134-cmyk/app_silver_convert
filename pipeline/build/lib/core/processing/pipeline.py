@@ -1,0 +1,519 @@
+"""Điều phối quy trình Silver từ template hoặc manifest đến upload_ready."""
+
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from core.source.manifest import read_jobs
+from core.source.folder_scanner import scan_folder
+from core.source.exclusions import excluded_record
+from core.source.smb_client import resolve_share
+from core.processing.job_state import (
+    DEFAULT_JOB_TEMP_DIR, job_environment, log_event, output_folder_name, retain_partial, run_command,
+    save_batch_errors, save_json, summarize, summarize_errors,
+)
+from core.ai.ai_client import DEFAULT_MODEL, OllamaClient
+from core.processing.pause import FILE_PAUSE_REQUEST, PAUSE_REQUEST, PAUSED_EXIT_CODE
+from core.processing.job_history import checkpoint_path, job_identity, lock_job
+from core.processing.record_progress import emit_record
+from core.ocr.tesseract_engine import TesseractReader, find_tesseract
+
+
+ROOT = Path(__file__).resolve().parents[2]
+ENGINE = ROOT / "pipeline"
+DATA = ROOT / "data"
+OCR_GROUPS = {"anh-ocr", "pdf", "xps", "archive"}
+
+
+def progress(event, **fields):
+    if os.environ.get("SILVER_PROGRESS") == "1":
+        print("SILVER_PROGRESS " + json.dumps({"event": event, **fields}), flush=True)
+
+
+def run(options):
+    started = datetime.now(timezone.utc)
+    output = (options.output or DATA / "output" / output_folder_name(started)).resolve()
+    raw = resolve_share(options.raw_root) if str(options.raw_root).startswith("\\\\") else options.raw_root.resolve(strict=True)
+    if not raw.is_dir():
+        raise ValueError(f"Nguồn phải là thư mục: {raw}")
+    if output.is_relative_to(raw) or DATA.is_relative_to(raw):
+        raise ValueError("Thư mục đầu ra phải nằm ngoài thư mục nguồn.")
+    source_arg = options.template or options.manifest
+    source = source_arg.resolve(strict=not options.resume) if source_arg else None
+    if source and not options.resume and not source.is_file():
+        raise ValueError(f"Đầu vào phải là tệp: {source}")
+    oda = options.oda_path.resolve(strict=True) if options.oda_path else None
+    if oda and not oda.is_file():
+        raise ValueError(f"Đường dẫn ODA phải trỏ đến tệp thực thi: {oda}")
+    tesseract = options.tesseract_path.resolve(strict=True) if options.tesseract_path else None
+    if tesseract and not tesseract.is_file():
+        raise ValueError(f"Đường dẫn Tesseract phải trỏ đến tệp thực thi: {tesseract}")
+    archive_temp_dir = getattr(options, "archive_temp_dir", None)
+    if archive_temp_dir:
+        options.archive_temp_dir = archive_temp_dir.resolve()
+        try:
+            with TemporaryDirectory(prefix="silver_archive_", dir=options.archive_temp_dir):
+                pass
+        except OSError as error:
+            raise ValueError(f"Không dùng được thư mục giải nén tạm {options.archive_temp_dir}: {error}") from error
+    if options.vlm:
+        try:
+            OllamaClient(options.vlm_model).check()
+        except (OSError, ValueError, KeyError) as error:
+            raise ValueError(
+                f"AI đã bật nhưng Ollama hoặc model {options.vlm_model} chưa sẵn sàng. "
+                f"Mở Ollama và kiểm tra model trước khi chạy. Chi tiết: {error}"
+            ) from error
+    job_id = job_identity(output)
+    images_root = getattr(options, "cad_images_dir", None)
+    if images_root:
+        images_root = options.cad_images_dir = images_root.resolve(strict=True)
+        if not images_root.is_dir() or images_root.is_relative_to(raw):
+            raise ValueError("Thư mục ảnh CAD phải tồn tại và nằm ngoài nguồn.")
+    cad_images = images_root / job_id if images_root else None
+    ifc_elements = output / "ifc_elements" if options.export_ifc_elements else None
+    if not options.resume:
+        try:
+            output.mkdir(parents=True, exist_ok=False)
+        except FileExistsError as error:
+            raise ValueError(f"Thư mục kết quả đã tồn tại. Chọn thư mục khác hoặc chạy lại: {output}") from error
+    job = DATA / "jobs" / job_id
+    checkpoint = job / "checkpoint.json"
+    if options.resume and not checkpoint.is_file():
+        job = output
+        checkpoint = job / "checkpoint.json"
+    if options.resume and not checkpoint.is_file():
+        raise ValueError(f"Không tìm thấy checkpoint cho {output}")
+    log_path = DATA / "logs" / f"{job_id}.log"
+    for directory in (job, log_path.parent, DEFAULT_JOB_TEMP_DIR, DATA / "cache"):
+        directory.mkdir(parents=True, exist_ok=True)
+    with lock_job(output), TemporaryDirectory(prefix="silver-", dir=DEFAULT_JOB_TEMP_DIR) as scratch:
+        if job != output:
+            save_json(output / "job_location.json", {"job_directory": str(job), "log_file": str(log_path)})
+        with job_environment(scratch, DATA / "cache", cad_images=cad_images, raw_root=raw,
+                             ifc_elements=ifc_elements), \
+                log_path.open("a", encoding="utf-8") as log:
+            try:
+                if cad_images:
+                    log_event(log, f"Thư mục ảnh CAD: {cad_images}")
+                return process_job(options, output, raw, source, oda, tesseract, started, checkpoint, log)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+                log_event(log, f"Job dừng: {error}")
+                raise
+
+
+def process_job(options, output, raw, source, oda, tesseract, started, checkpoint, log):
+    job = checkpoint.parent
+    if options.resume:
+        state = json.loads(checkpoint.read_text(encoding="utf-8"))
+        saved = state["settings"].get("tesseract")
+        if not tesseract and saved:
+            tesseract = Path(saved).resolve(strict=True)
+    elif not tesseract:
+        detected = find_tesseract()
+        if detected:
+            try:
+                TesseractReader(detected, options.tesseract_languages)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                log_event(log, f"Tesseract tự dò chưa dùng được, tiếp tục bằng PaddleOCR: {error}")
+            else:
+                tesseract = detected
+                log_event(log, f"Tesseract tự dò: {tesseract}")
+    settings = {
+        "raw_root": str(raw), "source": str(source) if source else None,
+        "source_mode": "template" if options.template else "manifest" if options.manifest else "scan",
+        "project": options.project, "oda": str(oda) if oda else None,
+        "tesseract": str(tesseract) if tesseract else None, "languages": options.tesseract_languages,
+        "ocr_device": options.ocr_device, "processing_group": options.processing_group,
+        "batch_size": options.batch_size, "server_uploaded_at": options.server_uploaded_at,
+    }
+    if options.vlm:
+        settings.update(vlm_model=options.vlm_model, vlm_limit=options.vlm_limit)
+    if options.test_limit is not None:
+        settings["test_limit"] = options.test_limit
+    if getattr(options, "archive_temp_dir", None):
+        settings["archive_temp_dir"] = str(options.archive_temp_dir)
+    if getattr(options, "cad_images_dir", None):
+        settings["cad_images_dir"] = str(options.cad_images_dir)
+    if options.export_ifc_elements:
+        settings["export_ifc_elements"] = True
+    if options.resume:
+        if state["settings"] != settings:
+            raise ValueError("Cấu hình phải giống lần chạy đầu để tiếp tục.")
+        manifest = Path(state["manifest"])
+    else:
+        manifest = source
+        log_event(log, f"Bắt đầu: {output}")
+        if not options.manifest:
+            inventory = job / "input.jsonl"
+            if options.template:
+                with source.open(encoding="utf-8-sig") as incoming, inventory.open("w", encoding="utf-8") as dest:
+                    for line in incoming:
+                        if line.strip():
+                            try:
+                                record = json.loads(line)
+                            except ValueError:
+                                record = None
+                            if not isinstance(record, dict) or not excluded_record(record):
+                                dest.write(line)
+            else:
+                scan_folder(raw, options.project, inventory, limit=options.test_limit or None)
+            manifest = split_template(options, output, inventory, raw, started, log)
+        else:
+            _, inventory_jobs = read_jobs(manifest, output, options.processing_group)
+            with (job / "input.jsonl").open("wb") as inventory:
+                for _, template, _ in inventory_jobs:
+                    with template.open(encoding="utf-8-sig") as stream:
+                        for line in stream:
+                            if line.strip():
+                                inventory.write((line.rstrip("\r\n") + "\n").encode("utf-8"))
+        state = {
+            "settings": settings, "manifest": str(manifest), "output": str(output),
+            "python": sys.executable, "completed_batches": [], "status": "running",
+        }
+        save_json(checkpoint, state)
+
+    layout, jobs = read_jobs(manifest, output, options.processing_group)
+    completed = set(state["completed_batches"])
+    if options.resume and state["status"] == "paused":
+        (output / PAUSE_REQUEST).unlink(missing_ok=True)
+        (output / FILE_PAUSE_REQUEST).unlink(missing_ok=True)
+    project_totals = Counter(batch["project"] for batch, _, _ in jobs) if layout else Counter()
+    project_files = Counter()
+    project_files_saved = Counter()
+    if layout:
+        for batch, _, _ in jobs:
+            project_files[batch["project"]] += batch["record_count"]
+            if batch["batch_id"] in completed:
+                project_files_saved[batch["project"]] += batch["record_count"]
+    project_done = Counter(
+        batch["project"] for batch, _, _ in jobs if layout and batch["batch_id"] in completed
+    )
+    project_positions = {project: index for index, project in enumerate(project_totals, 1)}
+    remaining = options.vlm_limit
+    if options.vlm and remaining:
+        for batch, _, directory in jobs:
+            report = directory / "vlm_usage.json"
+            if batch["batch_id"] in completed and report.is_file():
+                remaining -= json.loads(report.read_text(encoding="utf-8")).get("calls", 0)
+    progress(
+        "job", total=sum(batch["record_count"] for batch, _, _ in jobs),
+        done=sum(batch["record_count"] for batch, _, _ in jobs if batch["batch_id"] in completed),
+    )
+    if options.resume:
+        log_event(log, f"Tiếp tục job. Đã hoàn tất {len(completed)}/{len(jobs)} lô.")
+        for batch, _, directory in jobs:
+            if batch["batch_id"] in completed and not (directory / "errors.jsonl").is_file():
+                save_batch_errors(directory)
+        summarize_errors(job, jobs, completed)
+    for number, (batch, template, directory) in enumerate(jobs, 1):
+        if batch["batch_id"] in completed:
+            if not (directory / "silver_filled.jsonl").is_file():
+                raise ValueError(f"Thiếu kết quả của lô đã đánh dấu hoàn tất: {batch['batch_id']}")
+            continue
+        if (output / PAUSE_REQUEST).is_file() or (output / FILE_PAUSE_REQUEST).is_file():
+            return pause_job(output, job, jobs, completed, checkpoint, state, log)
+        if directory.exists():
+            retain_partial(output, directory)
+        project = batch["project"] if layout else None
+        if project:
+            progress("project", name=project, number=project_positions[project],
+                     total=len(project_totals), done=project_done[project], batches=project_totals[project],
+                     files=project_files[project], files_saved=project_files_saved[project])
+        try:
+            reuse = job / "paused-files" if state.get("paused_batch") == batch["batch_id"] else None
+            calls = process_batch(options, raw, oda, tesseract, batch, template, directory, number, len(jobs), log, remaining,
+                                  pause_file=output / FILE_PAUSE_REQUEST, reuse=reuse)
+            save_batch_errors(directory)
+            if options.vlm_limit:
+                remaining -= calls
+        except (OSError, subprocess.CalledProcessError) as error:
+            if isinstance(error, subprocess.CalledProcessError) and error.returncode == PAUSED_EXIT_CODE:
+                snapshot = job / "paused-files"
+                snapshot.mkdir(exist_ok=True)
+                if state.get("paused_batch") != batch["batch_id"]:
+                    for name in ("silver_base.jsonl", "silver_filled.vlm-paused.jsonl", "vlm_paused_usage.json"):
+                        (snapshot / name).unlink(missing_ok=True)
+                for name in ("silver_base.jsonl", "silver_filled.vlm-paused.jsonl", "vlm_paused_usage.json"):
+                    source_path = directory / name
+                    if source_path.is_file():
+                        shutil.copyfile(source_path, snapshot / name)
+                state["paused_batch"] = batch["batch_id"]
+                return pause_job(output, job, jobs, completed, checkpoint, state, log)
+            state["status"] = "interrupted"
+            save_json(checkpoint, state)
+            summarize_results(output, job, jobs, completed, state)
+            summarize_errors(job, jobs, completed, stopped_batch={
+                "batch_id": batch["batch_id"], "file_path": str(template),
+                "status": "BATCH_FAILED", "detail": f"Lô bị gián đoạn: {error}",
+            })
+            raise
+        completed.add(batch["batch_id"])
+        state["completed_batches"].append(batch["batch_id"])
+        if state.get("paused_batch") == batch["batch_id"]:
+            state.pop("paused_batch")
+        save_json(checkpoint, state)
+        progress("jsonl_saved", path=str(directory / "silver_filled.jsonl"))
+        if os.environ.get("SILVER_PROGRESS") == "1":
+            filled = directory / "silver_filled.jsonl"
+            with filled.open(encoding="utf-8-sig") as stream:
+                for line in stream:
+                    if line.strip():
+                        emit_record("record_final", json.loads(line), path=filled)
+        summarize_errors(job, jobs, completed)
+        if project:
+            project_done[project] += 1
+            project_files_saved[project] += batch["record_count"]
+            progress("project", name=project, number=project_positions[project],
+                     total=len(project_totals), done=project_done[project], batches=project_totals[project],
+                     files=project_files[project], files_saved=project_files_saved[project])
+            if project_done[project] == project_totals[project]:
+                log_event(log, f"Hoàn tất dự án {project}: {project_done[project]} lô.")
+    if (output / PAUSE_REQUEST).is_file() or (output / FILE_PAUSE_REQUEST).is_file():
+        return pause_job(output, job, jobs, completed, checkpoint, state, log)
+    test_mode = options.test_limit is not None
+    target = output / "output.jsonl" if test_mode else (output / "upload_ready" if layout else job / "output.jsonl")
+    progress("export", path=str(target))
+    summarize_results(output, job, jobs, completed, state)
+    summarize_errors(job, jobs, completed)
+    if layout and not test_mode and not (output / "upload_ready").is_dir():
+        args = ["--run", str(output), "--manifest", str(manifest)]
+        if options.processing_group:
+            args.extend(["--processing-group", options.processing_group])
+        run_command([sys.executable, "-m", "silver_transfer.export_silver_upload", *args], log, cwd=ENGINE)
+    from core.processing.archive_retry import save_report
+
+    save_report(output, job / "output.jsonl")
+    state["status"] = "complete"
+    save_json(checkpoint, state)
+    log_event(log, f"Hoàn tất: {output}")
+    return 0
+
+
+def summarize_results(output, job, jobs, completed, state, partial=None):
+    summarize(job, jobs, completed, partial)
+    if output != job and "test_limit" in state["settings"]:
+        summarize(output, jobs, completed, partial)
+
+
+def pause_job(output, job, jobs, completed, checkpoint, state, log):
+    partial = None
+    if state.get("paused_batch"):
+        snapshot = job / "paused-files"
+        vlm = snapshot / "silver_filled.vlm-paused.jsonl"
+        partial = vlm if vlm.is_file() else snapshot / "silver_base.jsonl"
+    summarize_results(output, job, jobs, completed, state, partial)
+    summarize_errors(job, jobs, completed)
+    state["status"] = "paused"
+    save_json(checkpoint, state)
+    (output / PAUSE_REQUEST).unlink(missing_ok=True)
+    (output / FILE_PAUSE_REQUEST).unlink(missing_ok=True)
+    log_event(log, f"Đã tạm dừng sau khi lưu {len(completed)}/{len(jobs)} lô.")
+    return PAUSED_EXIT_CODE
+
+
+def split_template(options, output, source, raw, started, log):
+    split = output / "templates"
+    run_command([
+        "node", str(ENGINE / "split_silver_template.mjs"), str(source), str(split),
+        str(options.batch_size), options.server_uploaded_at or "-",
+        started.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        str(raw),
+    ], log)
+    return split / "manifest.json"
+
+
+def process_batch(options, raw, oda, tesseract, batch, template, directory, number, total, log, remaining,
+                  *, pause_file, reuse=None):
+    progress("batch", number=number, total=total, group=batch["processing_group"],
+             project=batch.get("project"), files=batch["record_count"])
+    group = batch["processing_group"]
+    use_vlm = options.vlm and group == "anh-ocr" and (options.vlm_limit == 0 or remaining > 0)
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    args = [
+        "run", "--template", str(template), "--raw-root", str(raw),
+        "--out", str(directory), "--recover", "--auto-convert", "--index",
+        "--pause-file", str(pause_file),
+    ]
+    if reuse:
+        args.extend(["--reuse-base", str(reuse / "silver_base.jsonl")])
+    if oda:
+        args.extend(["--oda-path", str(oda)])
+    if getattr(options, "archive_temp_dir", None):
+        args.extend(["--archive-temp-dir", str(options.archive_temp_dir)])
+    if use_vlm:
+        args.append("--defer-handoff")
+    if group in OCR_GROUPS:
+        bundled = os.environ.get("SILVER_BUNDLED_RUNTIME") == "1"
+        if not bundled:
+            args.extend(["--ocr", "paddle", "--ocr-device", options.ocr_device])
+        elif tesseract:
+            args.extend(["--ocr", "tesseract"])
+        else:
+            log_event(log, "Máy chưa có Tesseract. Tiếp tục đọc nội dung có sẵn và metadata.")
+        if tesseract and (bundled or group in {"pdf", "archive"}):
+            args.extend(["--tesseract-path", str(tesseract), "--tesseract-languages", options.tesseract_languages])
+    log_event(log, f"Lô {number}/{total}: {batch['batch_id']} ({batch['record_count']} bản ghi)")
+    run_command([sys.executable, "-m", "silver_transfer", *args], log, cwd=ENGINE)
+    filled = directory / "silver_filled.jsonl"
+    calls = 0
+    if use_vlm:
+        progress("vlm", path=str(filled.with_suffix(".vlm.tmp")), target=str(filled))
+        resume_args = []
+        if reuse and (reuse / "silver_filled.vlm-paused.jsonl").is_file():
+            resume_args = ["--resume-rows", str(reuse / "silver_filled.vlm-paused.jsonl")]
+        run_command([
+            sys.executable, "-m", "core.ai.vlm_reader", "--silver", str(filled),
+            "--raw-root", str(raw), "--cache", str(DATA / "cache" / "vlm"),
+            "--model", options.vlm_model, "--limit", str(remaining),
+            "--pause-file", str(pause_file), *resume_args,
+        ], log, cwd=ENGINE)
+        report = json.loads((directory / "vlm_usage.json").read_text(encoding="utf-8"))
+        calls = report.get("calls", 0)
+        from core.processing.ocr_review import separate_image_ocr_details
+
+        separate_image_ocr_details(filled)
+        run_command([
+            sys.executable, "-m", "silver_transfer", "index", "build",
+            "--silver", str(filled), "--raw-root", str(raw), "--out", str(directory / "search"),
+        ], log, cwd=ENGINE)
+        run_command([
+            sys.executable, "-m", "silver_transfer", "finalize",
+            "--silver", str(filled), "--raw-root", str(raw), "--out", str(directory / "handoff"),
+        ], log, cwd=ENGINE)
+    if group == "anh-ocr":
+        run_command(["node", str(ENGINE / "split_image_ocr_results.mjs"), str(filled)], log)
+    log_event(log, f"Silver JSONL: {filled}")
+    return calls
+
+
+def restore_options(options):
+    checkpoint = checkpoint_path(DATA, options.output.resolve())
+    settings = json.loads(checkpoint.read_text(encoding="utf-8"))["settings"]
+    options.raw_root = Path(settings["raw_root"])
+    options.template = Path(settings["source"]) if settings["source_mode"] == "template" else None
+    options.manifest = Path(settings["source"]) if settings["source_mode"] == "manifest" else None
+    options.project = settings["project"]
+    options.test_limit = settings.get("test_limit")
+    options.oda_path = Path(settings["oda"]) if settings["oda"] else None
+    archive_temp_dir = settings.get("archive_temp_dir")
+    options.archive_temp_dir = Path(archive_temp_dir) if archive_temp_dir else None
+    cad_images_dir = settings.get("cad_images_dir")
+    options.cad_images_dir = Path(cad_images_dir) if cad_images_dir else None
+    options.export_ifc_elements = settings.get("export_ifc_elements", False)
+    options.tesseract_path = Path(settings["tesseract"]) if settings["tesseract"] else None
+    options.tesseract_languages = settings["languages"]
+    options.ocr_device = settings["ocr_device"]
+    options.batch_size = settings["batch_size"]
+    options.processing_group = settings["processing_group"]
+    options.server_uploaded_at = settings["server_uploaded_at"]
+    options.vlm = "vlm_model" in settings
+    if options.vlm:
+        options.vlm_model = settings["vlm_model"]
+        options.vlm_limit = settings["vlm_limit"]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--template", type=Path)
+    source.add_argument("--manifest", type=Path)
+    source.add_argument("--project", help="Quét thư mục gốc với mã dự án này.")
+    parser.add_argument("--raw-root", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--retry-partial-zip", action="store_true")
+    parser.add_argument("--oda-path", type=Path)
+    parser.add_argument("--archive-temp-dir", type=Path)
+    parser.add_argument("--cad-images-dir", type=Path)
+    parser.add_argument("--export-ifc-elements", action="store_true")
+    parser.add_argument("--tesseract-path", type=Path)
+    parser.add_argument("--tesseract-languages", default="vie+eng")
+    parser.add_argument("--processing-group")
+    parser.add_argument("--server-uploaded-at")
+    parser.add_argument("--batch-size", type=int, default=5000)
+    parser.add_argument("--test-limit", type=int, help="Chỉ xuất JSONL kiểm tra. Dùng 0 để đọc toàn bộ tệp.")
+    parser.add_argument("--ocr-device", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument("--vlm", action="store_true")
+    parser.add_argument("--vlm-model", default=DEFAULT_MODEL)
+    parser.add_argument("--vlm-limit", type=int, default=30)
+    options = parser.parse_args(argv)
+    if options.retry_partial_zip:
+        if not options.output or options.resume:
+            parser.error("--retry-partial-zip cần --output của job đã hoàn tất.")
+        try:
+            retry_partial_zip(options)
+            return 0
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"Lỗi xử lý tiếp ZIP: {error}", file=sys.stderr)
+            return 1
+    if options.vlm_limit < 0:
+        parser.error("--vlm-limit phải từ 0 trở lên. Dùng 0 để xử lý tất cả ảnh đủ điều kiện.")
+    if options.resume and not options.output:
+        parser.error("--resume cần --output trỏ đến thư mục job hiện có.")
+    if options.resume and not (options.raw_root or options.template or options.manifest or options.project):
+        try:
+            restore_options(options)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(f"Không đọc được cấu hình job đã lưu: {error}")
+    if not options.raw_root or not (options.template or options.manifest or options.project):
+        parser.error("Cần --raw-root và một trong --template, --manifest hoặc --project.")
+    if options.project and not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", options.project):
+        parser.error("Mã dự án chỉ dùng chữ thường, số, dấu gạch ngang hoặc gạch dưới.")
+    if not 1 <= options.batch_size <= 5000:
+        parser.error("--batch-size phải từ 1 đến 5000.")
+    if options.test_limit is not None and (not options.project or options.test_limit < 0):
+        parser.error("--test-limit cần --project và số tệp từ 0 trở lên.")
+    if options.manifest and options.server_uploaded_at:
+        parser.error("--server-uploaded-at chỉ dùng với --template.")
+    try:
+        return run(options)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        print(f"Lỗi quy trình Silver: {error}", file=sys.stderr)
+        return 1
+
+
+def retry_partial_zip(options):
+    from core.ocr.ocr_router import open_ocr
+    from core.processing.archive_retry import retry
+
+    output = options.output.resolve(strict=True)
+    chosen_temp = options.archive_temp_dir
+    with lock_job(output):
+        checkpoint = checkpoint_path(DATA, output)
+        state = json.loads(checkpoint.read_text(encoding="utf-8"))
+        if state["status"] != "complete":
+            raise ValueError("Hoàn tất job trước khi xử lý tiếp ZIP PARTIAL.")
+        restore_options(options)
+        archive_temp = chosen_temp or options.archive_temp_dir
+        if archive_temp:
+            archive_temp = archive_temp.resolve(strict=True)
+            if not archive_temp.is_dir():
+                raise ValueError(f"Thư mục giải nén tạm không hợp lệ: {archive_temp}")
+        raw = resolve_share(options.raw_root) if str(options.raw_root).startswith("\\\\") else options.raw_root.resolve(strict=True)
+        scratch_root = DEFAULT_JOB_TEMP_DIR
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="silver-zip-retry-", dir=scratch_root) as scratch:
+            with job_environment(scratch, DATA / "cache"):
+                bundled = os.environ.get("SILVER_BUNDLED_RUNTIME") == "1"
+                ocr = None
+                if not bundled or options.tesseract_path:
+                    ocr = open_ocr("tesseract" if bundled else "paddle", 0.85, options.ocr_device,
+                                   tesseract_path=options.tesseract_path,
+                                   tesseract_languages=options.tesseract_languages)
+                retry(output, checkpoint.parent / "output.jsonl", raw, ocr,
+                      oda_path=options.oda_path, archive_temp_dir=archive_temp or Path(scratch))
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+    raise SystemExit(main())

@@ -8,6 +8,7 @@ version = "0.1.0"
 requires-python = ">=3.10"
 dependencies = [
     "Pillow>=10,<13",
+    "fonttools>=4,<5",
     "PyMuPDF>=1.24,<2",
     "python-pptx>=1,<2",
     "python-docx>=1.1,<2",
@@ -23,6 +24,13 @@ dependencies = [
 recovery = ["resvg-py>=0.5,<1", "ezdxf>=1.3,<2"]
 large-images = ["pyvips[binary]"]
 bim = ["ifcopenshell>=0.8,<1"]
+revit = ["rvt>=0.29,<0.30"]
+office-technical = ["scipy", "extract-msg", "mpxj"]
+file-metadata = ["oletools>=0.60,<1", "pylnk3>=0.4,<1"]
+access = ["pyodbc>=5,<6"]
+berkeley-db = ["berkeleydb>=18.1.8,<19"]
+leveldb = ["plyvel>=1.5,<2"]
+rocksdb = ["rocksdict>=0.3,<1"]
 ocr-local = ["paddleocr>=3.3,<4", "paddlepaddle>=3.2,<4"]
 
 [project.scripts]

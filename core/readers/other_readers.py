@@ -8,5 +8,5 @@ def read_container(path, ext, ocr, extract, supported, oda_path, *, archive_temp
     child_types = supported | {'.ai', '.dwg', '.dxf', '.svg'}
     if ocr is not None:
         child_types |= {'.jfif'}
-    return extract_archive(path, ocr, extract, child_types, oda_path=oda_path,
+    return extract_archive(path, ocr, extract, child_types, oda_path=oda_path, extension=ext,
                            archive_temp_dir=archive_temp_dir, archive_progress=archive_progress)

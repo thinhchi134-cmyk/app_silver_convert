@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 
 from core.source.manifest import read_jobs
 from core.source.folder_scanner import scan_folder
+from core.source.exclusions import excluded_record
 from core.source.smb_client import resolve_share
 from core.processing.job_state import (
     DEFAULT_JOB_TEMP_DIR, job_environment, log_event, output_folder_name, retain_partial, run_command,
@@ -29,7 +30,7 @@ from core.ocr.tesseract_engine import TesseractReader, find_tesseract
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = ROOT / "pipeline"
 DATA = ROOT / "data"
-OCR_GROUPS = {"anh-ocr", "pdf", "archive"}
+OCR_GROUPS = {"anh-ocr", "pdf", "xps", "archive"}
 
 
 def progress(event, **fields):
@@ -71,12 +72,27 @@ def run(options):
                 f"AI đã bật nhưng Ollama hoặc model {options.vlm_model} chưa sẵn sàng. "
                 f"Mở Ollama và kiểm tra model trước khi chạy. Chi tiết: {error}"
             ) from error
+    job_id = job_identity(output)
+    images_root = getattr(options, "cad_images_dir", None)
+    if images_root:
+        images_root = options.cad_images_dir = images_root.resolve(strict=True)
+        if not images_root.is_dir() or images_root.is_relative_to(raw):
+            raise ValueError("Thư mục ảnh CAD phải tồn tại và nằm ngoài nguồn.")
+    cad_images = images_root / job_id if images_root else None
+    ifc_elements = output / "ifc_elements" if options.export_ifc_elements else None
+    cad_unicode_debug = output / "cad_unicode_debug" if getattr(options, "cad_unicode_debug", False) else None
     if not options.resume:
         try:
             output.mkdir(parents=True, exist_ok=False)
         except FileExistsError as error:
             raise ValueError(f"Thư mục kết quả đã tồn tại. Chọn thư mục khác hoặc chạy lại: {output}") from error
-    job_id = job_identity(output)
+    if cad_images:
+        cad_images.mkdir(parents=True, exist_ok=True)
+        save_json(output / "cad_images_location.json", {
+            "path": str(cad_images),
+            "job_id": job_id,
+            "note": "Contains full CAD previews and proxy-only previews when cached proxy graphics exist.",
+        })
     job = DATA / "jobs" / job_id
     checkpoint = job / "checkpoint.json"
     if options.resume and not checkpoint.is_file():
@@ -90,8 +106,12 @@ def run(options):
     with lock_job(output), TemporaryDirectory(prefix="silver-", dir=DEFAULT_JOB_TEMP_DIR) as scratch:
         if job != output:
             save_json(output / "job_location.json", {"job_directory": str(job), "log_file": str(log_path)})
-        with job_environment(scratch, DATA / "cache"), log_path.open("a", encoding="utf-8") as log:
+        with job_environment(scratch, DATA / "cache", cad_images=cad_images, raw_root=raw,
+                             ifc_elements=ifc_elements, cad_unicode_debug=cad_unicode_debug), \
+                log_path.open("a", encoding="utf-8") as log:
             try:
+                if cad_images:
+                    log_event(log, f"Thư mục ảnh CAD: {cad_images}")
                 return process_job(options, output, raw, source, oda, tesseract, started, checkpoint, log)
             except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
                 log_event(log, f"Job dừng: {error}")
@@ -125,8 +145,16 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
     }
     if options.vlm:
         settings.update(vlm_model=options.vlm_model, vlm_limit=options.vlm_limit)
+    if options.test_limit is not None:
+        settings["test_limit"] = options.test_limit
     if getattr(options, "archive_temp_dir", None):
         settings["archive_temp_dir"] = str(options.archive_temp_dir)
+    if getattr(options, "cad_images_dir", None):
+        settings["cad_images_dir"] = str(options.cad_images_dir)
+    if options.export_ifc_elements:
+        settings["export_ifc_elements"] = True
+    if getattr(options, "cad_unicode_debug", False):
+        settings["cad_unicode_debug"] = True
     if options.resume:
         if state["settings"] != settings:
             raise ValueError("Cấu hình phải giống lần chạy đầu để tiếp tục.")
@@ -137,9 +165,17 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         if not options.manifest:
             inventory = job / "input.jsonl"
             if options.template:
-                shutil.copyfile(source, inventory)
+                with source.open(encoding="utf-8-sig") as incoming, inventory.open("w", encoding="utf-8") as dest:
+                    for line in incoming:
+                        if line.strip():
+                            try:
+                                record = json.loads(line)
+                            except ValueError:
+                                record = None
+                            if not isinstance(record, dict) or not excluded_record(record):
+                                dest.write(line)
             else:
-                scan_folder(raw, options.project, inventory)
+                scan_folder(raw, options.project, inventory, limit=options.test_limit or None)
             manifest = split_template(options, output, inventory, raw, started, log)
         else:
             _, inventory_jobs = read_jobs(manifest, output, options.processing_group)
@@ -175,9 +211,11 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
     remaining = options.vlm_limit
     if options.vlm and remaining:
         for batch, _, directory in jobs:
-            report = directory / "vlm_usage.json"
-            if batch["batch_id"] in completed and report.is_file():
-                remaining -= json.loads(report.read_text(encoding="utf-8")).get("calls", 0)
+            if batch["batch_id"] in completed:
+                for report_name in ("vlm_usage.json", "text_correction_usage.json"):
+                    report = directory / report_name
+                    if report.is_file():
+                        remaining -= json.loads(report.read_text(encoding="utf-8")).get("calls", 0)
     progress(
         "job", total=sum(batch["record_count"] for batch, _, _ in jobs),
         done=sum(batch["record_count"] for batch, _, _ in jobs if batch["batch_id"] in completed),
@@ -224,7 +262,7 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                 return pause_job(output, job, jobs, completed, checkpoint, state, log)
             state["status"] = "interrupted"
             save_json(checkpoint, state)
-            summarize(job, jobs, completed)
+            summarize_results(output, job, jobs, completed, state)
             summarize_errors(job, jobs, completed, stopped_batch={
                 "batch_id": batch["batch_id"], "file_path": str(template),
                 "status": "BATCH_FAILED", "detail": f"Lô bị gián đoạn: {error}",
@@ -253,10 +291,12 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                 log_event(log, f"Hoàn tất dự án {project}: {project_done[project]} lô.")
     if (output / PAUSE_REQUEST).is_file() or (output / FILE_PAUSE_REQUEST).is_file():
         return pause_job(output, job, jobs, completed, checkpoint, state, log)
-    progress("export", path=str(output / "upload_ready") if layout else str(job / "output.jsonl"))
-    summarize(job, jobs, completed)
+    test_mode = options.test_limit is not None
+    target = output / "output.jsonl" if test_mode else (output / "upload_ready" if layout else job / "output.jsonl")
+    progress("export", path=str(target))
+    summarize_results(output, job, jobs, completed, state)
     summarize_errors(job, jobs, completed)
-    if layout and not (output / "upload_ready").is_dir():
+    if layout and not test_mode and not (output / "upload_ready").is_dir():
         args = ["--run", str(output), "--manifest", str(manifest)]
         if options.processing_group:
             args.extend(["--processing-group", options.processing_group])
@@ -270,13 +310,19 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
     return 0
 
 
+def summarize_results(output, job, jobs, completed, state, partial=None):
+    summarize(job, jobs, completed, partial)
+    if output != job and "test_limit" in state["settings"]:
+        summarize(output, jobs, completed, partial)
+
+
 def pause_job(output, job, jobs, completed, checkpoint, state, log):
     partial = None
     if state.get("paused_batch"):
         snapshot = job / "paused-files"
         vlm = snapshot / "silver_filled.vlm-paused.jsonl"
         partial = vlm if vlm.is_file() else snapshot / "silver_base.jsonl"
-    summarize(job, jobs, completed, partial)
+    summarize_results(output, job, jobs, completed, state, partial)
     summarize_errors(job, jobs, completed)
     state["status"] = "paused"
     save_json(checkpoint, state)
@@ -302,7 +348,8 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
     progress("batch", number=number, total=total, group=batch["processing_group"],
              project=batch.get("project"), files=batch["record_count"])
     group = batch["processing_group"]
-    use_vlm = options.vlm and group == "anh-ocr" and (options.vlm_limit == 0 or remaining > 0)
+    ai_budget_available = options.vlm and (options.vlm_limit == 0 or remaining > 0)
+    use_vlm = ai_budget_available and group == "anh-ocr"
     directory.parent.mkdir(parents=True, exist_ok=True)
     args = [
         "run", "--template", str(template), "--raw-root", str(raw),
@@ -317,15 +364,41 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
         args.extend(["--archive-temp-dir", str(options.archive_temp_dir)])
     if use_vlm:
         args.append("--defer-handoff")
+    if ai_budget_available:
+        args.extend([
+            "--proofread-text", "--proofread-model", options.vlm_model,
+            "--proofread-limit", str(remaining),
+        ])
     if group in OCR_GROUPS:
-        args.extend(["--ocr", "paddle", "--ocr-device", options.ocr_device])
-        if tesseract and group in {"pdf", "archive"}:
+        bundled = os.environ.get("SILVER_BUNDLED_RUNTIME") == "1"
+        if not bundled:
+            args.extend(["--ocr", "paddle", "--ocr-device", options.ocr_device])
+        elif tesseract:
+            args.extend(["--ocr", "tesseract"])
+        else:
+            log_event(log, "Máy chưa có Tesseract. Tiếp tục đọc nội dung có sẵn và metadata.")
+        if tesseract and (bundled or group in {"pdf", "archive"}):
             args.extend(["--tesseract-path", str(tesseract), "--tesseract-languages", options.tesseract_languages])
     log_event(log, f"Lô {number}/{total}: {batch['batch_id']} ({batch['record_count']} bản ghi)")
     run_command([sys.executable, "-m", "silver_transfer", *args], log, cwd=ENGINE)
     filled = directory / "silver_filled.jsonl"
-    calls = 0
-    if use_vlm:
+    correction_report = json.loads(
+        (directory / "text_correction_usage.json").read_text(encoding="utf-8")
+    )
+    correction_calls = correction_report.get("calls", 0)
+    calls = correction_calls
+    log_event(
+        log,
+        f"Rà soát chữ: nghi vấn {correction_report.get('flagged', 0)}, "
+        f"đã sửa {correction_report.get('changed', 0)}, "
+        f"AI {correction_calls} lượt, lỗi AI {correction_report.get('llm_errors', 0)}; "
+        f"debug: {correction_report.get('debug_file')}"
+    )
+    remaining_for_vlm = (
+        0 if options.vlm_limit == 0 else max(0, remaining - correction_calls)
+    )
+    should_run_vlm = use_vlm and (options.vlm_limit == 0 or remaining_for_vlm > 0)
+    if should_run_vlm:
         progress("vlm", path=str(filled.with_suffix(".vlm.tmp")), target=str(filled))
         resume_args = []
         if reuse and (reuse / "silver_filled.vlm-paused.jsonl").is_file():
@@ -333,11 +406,28 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
         run_command([
             sys.executable, "-m", "core.ai.vlm_reader", "--silver", str(filled),
             "--raw-root", str(raw), "--cache", str(DATA / "cache" / "vlm"),
-            "--model", options.vlm_model, "--limit", str(remaining),
+            "--model", options.vlm_model, "--limit", str(remaining_for_vlm),
             "--pause-file", str(pause_file), *resume_args,
         ], log, cwd=ENGINE)
         report = json.loads((directory / "vlm_usage.json").read_text(encoding="utf-8"))
-        calls = report.get("calls", 0)
+        calls += report.get("calls", 0)
+        from core.processing.ocr_review import separate_image_ocr_details
+
+        separate_image_ocr_details(filled)
+        run_command([
+            sys.executable, "-m", "silver_transfer", "index", "build",
+            "--silver", str(filled), "--raw-root", str(raw), "--out", str(directory / "search"),
+        ], log, cwd=ENGINE)
+        run_command([
+            sys.executable, "-m", "silver_transfer", "finalize",
+            "--silver", str(filled), "--raw-root", str(raw), "--out", str(directory / "handoff"),
+        ], log, cwd=ENGINE)
+    elif use_vlm:
+        # Extraction deferred handoff in anticipation of VLM; text proofreading
+        # may have consumed the remaining shared AI call budget.
+        from core.processing.ocr_review import separate_image_ocr_details
+
+        separate_image_ocr_details(filled)
         run_command([
             sys.executable, "-m", "silver_transfer", "index", "build",
             "--silver", str(filled), "--raw-root", str(raw), "--out", str(directory / "search"),
@@ -359,9 +449,14 @@ def restore_options(options):
     options.template = Path(settings["source"]) if settings["source_mode"] == "template" else None
     options.manifest = Path(settings["source"]) if settings["source_mode"] == "manifest" else None
     options.project = settings["project"]
+    options.test_limit = settings.get("test_limit")
     options.oda_path = Path(settings["oda"]) if settings["oda"] else None
     archive_temp_dir = settings.get("archive_temp_dir")
     options.archive_temp_dir = Path(archive_temp_dir) if archive_temp_dir else None
+    cad_images_dir = settings.get("cad_images_dir")
+    options.cad_images_dir = Path(cad_images_dir) if cad_images_dir else None
+    options.export_ifc_elements = settings.get("export_ifc_elements", False)
+    options.cad_unicode_debug = settings.get("cad_unicode_debug", False)
     options.tesseract_path = Path(settings["tesseract"]) if settings["tesseract"] else None
     options.tesseract_languages = settings["languages"]
     options.ocr_device = settings["ocr_device"]
@@ -386,11 +481,16 @@ def main(argv=None):
     parser.add_argument("--retry-partial-zip", action="store_true")
     parser.add_argument("--oda-path", type=Path)
     parser.add_argument("--archive-temp-dir", type=Path)
+    parser.add_argument("--cad-images-dir", type=Path)
+    parser.add_argument("--export-ifc-elements", action="store_true")
+    parser.add_argument("--cad-unicode-debug", action="store_true",
+                        help="Chuyển text CAD đủ điều kiện sang Unicode, lưu bản DXF và bộ debug riêng.")
     parser.add_argument("--tesseract-path", type=Path)
     parser.add_argument("--tesseract-languages", default="vie+eng")
     parser.add_argument("--processing-group")
     parser.add_argument("--server-uploaded-at")
     parser.add_argument("--batch-size", type=int, default=5000)
+    parser.add_argument("--test-limit", type=int, help="Chỉ xuất JSONL kiểm tra. Dùng 0 để đọc toàn bộ tệp.")
     parser.add_argument("--ocr-device", choices=("cpu", "gpu"), default="cpu")
     parser.add_argument("--vlm", action="store_true")
     parser.add_argument("--vlm-model", default=DEFAULT_MODEL)
@@ -420,6 +520,8 @@ def main(argv=None):
         parser.error("Mã dự án chỉ dùng chữ thường, số, dấu gạch ngang hoặc gạch dưới.")
     if not 1 <= options.batch_size <= 5000:
         parser.error("--batch-size phải từ 1 đến 5000.")
+    if options.test_limit is not None and (not options.project or options.test_limit < 0):
+        parser.error("--test-limit cần --project và số tệp từ 0 trở lên.")
     if options.manifest and options.server_uploaded_at:
         parser.error("--server-uploaded-at chỉ dùng với --template.")
     try:
@@ -451,9 +553,12 @@ def retry_partial_zip(options):
         scratch_root.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix="silver-zip-retry-", dir=scratch_root) as scratch:
             with job_environment(scratch, DATA / "cache"):
-                ocr = open_ocr("paddle", 0.85, options.ocr_device,
-                               tesseract_path=options.tesseract_path,
-                               tesseract_languages=options.tesseract_languages)
+                bundled = os.environ.get("SILVER_BUNDLED_RUNTIME") == "1"
+                ocr = None
+                if not bundled or options.tesseract_path:
+                    ocr = open_ocr("tesseract" if bundled else "paddle", 0.85, options.ocr_device,
+                                   tesseract_path=options.tesseract_path,
+                                   tesseract_languages=options.tesseract_languages)
                 retry(output, checkpoint.parent / "output.jsonl", raw, ocr,
                       oda_path=options.oda_path, archive_temp_dir=archive_temp or Path(scratch))
 

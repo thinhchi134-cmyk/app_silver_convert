@@ -1,5 +1,5 @@
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHBoxLayout, QPushButton, QSplitter
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSplitter, QVBoxLayout, QWidget
 
 from app.components.log_panel import LogPanel
 from app.components.progress_panel import ProgressPanel
@@ -15,7 +15,12 @@ class ProcessingPage(Page):
         self.records = RecordTables()
         self.content.addWidget(self.progress)
         split = QSplitter(Qt.Orientation.Horizontal)
-        split.addWidget(self.log)
+        log_panel = QWidget()
+        log_layout = QVBoxLayout(log_panel)
+        log_layout.setContentsMargins(0, 0, 0, 0)
+        log_layout.addWidget(QLabel("Nhật ký xử lý"))
+        log_layout.addWidget(self.log, 1)
+        split.addWidget(log_panel)
         split.addWidget(self.records)
         split.setSizes([350, 550])
         self.content.addWidget(split, 1)
@@ -36,14 +41,18 @@ class ProcessingPage(Page):
         self.file_pause_button.setEnabled(False)
         self.file_pause_button.clicked.connect(pause_after_file)
         self.abort_button = QPushButton("Dừng ngay")
+        self.abort_button.setObjectName("abort")
         self.abort_button.setEnabled(False)
         self.abort_button.clicked.connect(abort)
-        actions.addWidget(back)
-        actions.addWidget(export)
         actions.addStretch()
         actions.addWidget(self.pause_button)
         actions.addWidget(self.file_pause_button)
         actions.addWidget(self.abort_button)
+        self.content.addLayout(actions)
+        actions = QHBoxLayout()
+        actions.addWidget(back)
+        actions.addWidget(export)
+        actions.addStretch()
         actions.addWidget(self.resume_button)
         actions.addWidget(self.run_button)
         self.content.addLayout(actions)

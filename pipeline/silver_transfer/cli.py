@@ -40,6 +40,11 @@ def run(argv):
     parser.add_argument("--archive-temp-dir", type=Path)
     parser.add_argument("--index", action="store_true", help="Build a keyword index")
     parser.add_argument("--defer-handoff", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--proofread-text", action="store_true",
+                        help="Rà soát đoạn PDF/CAD/OCR nghi lỗi bằng Ollama cục bộ")
+    parser.add_argument("--proofread-model", default="qwen3.5:4b")
+    parser.add_argument("--proofread-limit", type=int, default=30,
+                        help="Số đoạn tối đa gửi Ollama; 0 là không giới hạn")
     parser.add_argument("--pause-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--reuse-base", type=Path, help=argparse.SUPPRESS)
     add_arguments(parser)
@@ -95,6 +100,20 @@ def run(argv):
         from .merge_extraction import merge
         merge(base, silver, sources)
 
+    from core.processing.text_correction import clean_silver
+    correction_stats = clean_silver(
+        silver,
+        model=args.proofread_model if args.proofread_text else None,
+        max_calls=args.proofread_limit,
+    )
+    (out / "text_correction_usage.json").write_text(
+        json.dumps(correction_stats, ensure_ascii=False, indent=2), encoding="utf-8",
+    )
+
+    if not args.defer_handoff:
+        from core.processing.ocr_review import separate_image_ocr_details
+
+        separate_image_ocr_details(silver)
     if (args.index or args.ocr) and not args.defer_handoff:
         invoke("index", ["build", *silver_args, "--out", out / "search"])
     if not args.defer_handoff:

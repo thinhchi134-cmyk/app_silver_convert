@@ -1,0 +1,2 @@
+[console_scripts]
+silver-transfer = silver_transfer.cli:main

@@ -12,8 +12,10 @@ from pathlib import Path, PureWindowsPath
 from .chunking import split_chunks
 from core.processing.filename_normalizer import clean_filename
 from core.processing.metadata_extractor import source_hash
+from core.readers.file_type_detector import detect_extension
 from core.readers.registry import IMAGE, SUPPORTED, extract
 from core.source.local_client import file_index, resolve_file
+from core.source.exclusions import excluded_path, excluded_record
 from core.processing.pause import PAUSED_EXIT_CODE
 from core.processing.record_progress import emit_record
 
@@ -38,6 +40,8 @@ def ocr_image_records(template, root, by_name, by_relative):
     image_extensions = IMAGE | {'.jfif'}
     image_rows = set()
     for number, record in template_records(template):
+        if excluded_record(record):
+            continue
         path, _ = resolve_file(record, root, by_name, by_relative)
         name = record.get('file_name') or PureWindowsPath(record.get('file_path') or '').name
         suffix = Path(clean_filename(path.name if path else name)).suffix
@@ -93,6 +97,10 @@ def main(argv=None):
         if report_progress:
             print("SILVER_PROGRESS " + json.dumps({"event": "writing", "path": str(out)}), flush=True)
         for num,r in template_records(tmpl):
+            if excluded_record(r):
+                if report_progress:
+                    print('SILVER_PROGRESS {"event":"file_done"}', flush=True)
+                continue
             previous = saved.get((r["document_id"], r["version_id"]))
             if previous is not None:
                 dest.write(json.dumps(previous, ensure_ascii=False) + "\n")
@@ -107,6 +115,10 @@ def main(argv=None):
                     raise SystemExit(PAUSED_EXIT_CODE)
                 continue
             p,error=resolve_file(r,root,by_name,by_relative)
+            if p and excluded_path(str(p)):
+                if report_progress:
+                    print('SILVER_PROGRESS {"event":"file_done"}', flush=True)
+                continue
             if report_progress:
                 name = r.get("file_name") or r.get("file_path")
                 folder = str(p.parent) if p else None
@@ -124,17 +136,24 @@ def main(argv=None):
                     if args.verify_hash and re.fullmatch(r'[a-fA-F0-9]{64}', expected) and source_hash(p) != expected.lower():
                         status='HASH_MISMATCH'
                         detail='Raw file SHA256 does not match template. Skipped extraction to avoid mixing versions.'
-                    elif (extension := Path(clean_filename(p.name)).suffix.casefold()) not in SUPPORTED and not (ocr and extension == '.jfif'):
+                    elif (extension := detect_extension(p)) not in SUPPORTED and not (
+                        (ocr and extension == '.jfif') or (extension == '.dwg' and extension != p.suffix.casefold())
+                    ):
                         status='UNSUPPORTED'
-                        detail=f'No parser registered for extension {p.suffix}. Raw file remains searchable by filename/metadata only.'
+                        detail = (
+                            f'No parser registered for extension {p.suffix}. Raw file remains searchable by filename/metadata only.'
+                            if p.suffix else 'Tệp không có đuôi và chưa nhận diện được định dạng từ header.'
+                        )
                     else:
                         archive_progress = None
-                        if extension == '.zip':
+                        if extension == '.zip' and p.suffix.casefold() == '.zip':
                             archive_progress = {"archives": {}, "files": {}, "sha256": source_hash(p)}
                         chunks,pages,detail,status,complete=extract(
                             p, ocr, oda_path=args.oda_path, archive_temp_dir=args.archive_temp_dir,
-                            archive_progress=archive_progress,
+                            archive_progress=archive_progress, detected_extension=extension,
                         )
+                        if extension != Path(clean_filename(p.name)).suffix.casefold():
+                            detail = f"Nhận diện {extension[1:].upper()} từ header. {detail}"
                         if archive_progress is not None and status == "PARTIAL":
                             r["archive_progress"] = archive_progress
                         r['chunks']=split_chunks(chunks)

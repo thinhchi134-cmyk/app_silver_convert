@@ -20,7 +20,7 @@ PDF_SCALE = 3
 def add_arguments(parser):
     parser.add_argument("--tesseract-path", type=Path, help="Tesseract executable for scanned PDF pages.")
     parser.add_argument("--tesseract-languages", default="vie+eng")
-    parser.add_argument("--ocr", choices=("paddle", "google", "fallback"),
+    parser.add_argument("--ocr", choices=("paddle", "google", "fallback", "tesseract"),
                         help="OCR images and scanned PDF pages. Google modes send crops to Cloud Vision.")
     parser.add_argument("--ocr-min-confidence", type=float, default=0.85)
     parser.add_argument("--ocr-device", choices=("cpu", "gpu"), default="cpu",
@@ -88,6 +88,9 @@ def open_ocr(mode, minimum, device="cpu", *, tesseract_path=None, tesseract_lang
         from core.ocr.tesseract_engine import TesseractReader
 
         pdf_reader = TesseractReader(tesseract_path, tesseract_languages)
+    if mode == "tesseract" and pdf_reader:
+        readers.append(pdf_reader)
+        pdf_reader = None
     return OCR(readers, minimum, pdf_reader=pdf_reader)
 
 # tạo ra các ô (tiles) từ hình ảnh dựa trên chiều rộng, chiều cao, kích thước ô và bước nhảy.

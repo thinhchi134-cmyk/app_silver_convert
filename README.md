@@ -65,6 +65,34 @@ nvidia-smi
 
 Nếu lệnh cuối in `[2.]`, PaddlePaddle đã thực thi phép tính trên GPU. Lần đầu chạy OCR cần mạng để tải model khi chưa có cache. Windows cần SQLite có FTS5 để tạo chỉ mục tìm kiếm từ khóa.
 
+### Cài bộ đọc FIG MATLAB, Outlook MSG và Microsoft Project MPP
+
+```powershell
+& $silverPython -m pip install --user '.\pipeline[office-technical]'
+```
+
+MPP dùng MPXJ và cần Java cùng kiến trúc với Python. Nếu Java chưa được tự dò,
+đặt `JAVA_HOME` đến thư mục cài Java trước khi mở app. DWT dùng ODA và ezdxf. Với DST
+cần bản xuất XML, đặt cạnh nguồn với tên như `sheet-set.dst.xml`.
+
+### Bật trích mã VBA, shortcut và metadata video
+
+```powershell
+$silverPython = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'
+& $silverPython -m pip install --user '.\pipeline[file-metadata]'
+```
+
+DVB dùng oletools, còn LNK và MAS có chữ ký Shell Link dùng pylnk3.
+MOV/MP4 tự dò `ffprobe` trong PATH và một số thư mục cài FFmpeg phổ biến. Nếu cài ở chỗ khác, đặt biến môi trường trước khi mở app:
+
+```powershell
+$env:SILVER_FFPROBE = 'C:\ffmpeg\bin\ffprobe.exe'
+& $env:SILVER_FFPROBE -version
+```
+
+MOV/MP4 vẫn được ghi metadata tên và dung lượng khi thiếu ffprobe; khi có ffprobe, app bổ sung container, thời lượng, codec, độ phân giải, audio và tag sẵn có. App không tự chép lời nói trong video.
+.2pm và .5pm dùng cùng ODA và ezdxf với DWG khi chữ ký khớp.
+
 ### Cài Tesseract OCR cho PDF scan
 
 Tải bộ cài Windows x64 theo mục **Windows** trong tài liệu Tesseract. Chọn tiếng Việt và tiếng Anh trong bộ cài nếu có. Nếu thiếu, tải tệp `vie.traineddata` hoặc `eng.traineddata` và chép vào thư mục `tessdata` của bản cài. [Hướng dẫn cài Tesseract](https://tesseract-ocr.github.io/tessdoc/Installation.html#windows) · [Kho dữ liệu ngôn ngữ](https://github.com/tesseract-ocr/tessdata)
@@ -118,8 +146,24 @@ Thay `DOMAIN\ai.read` bằng tên đăng nhập mạng đầy đủ do IT cấp.
 ### Định dạng đặc thù
 
 - **SVG, DWG, Illustrator** — bước phục hồi dùng chung logic tìm nguồn với bước đọc ban đầu. SVG có thể tạo PNG, DWG có thể chuyển thành DXF qua ODA, Illustrator có thể trích nội dung nếu có PDF tương thích nhúng bên trong. Kết quả và lý do lỗi được gộp vào bản ghi Silver.
-- **SQLite** — `.db`, `.sqlite` và `.sqlite3` có chữ ký SQLite được mở chỉ đọc. Các hàng và cột của bảng thường được ghi vào `chunks`, giá trị nhị phân dùng Base64. DB thuộc định dạng khác được báo `UNSUPPORTED`.
-- **Revit và IFC** — đọc IFC trực tiếp hoặc lấy nội dung từ bản IFC đã xuất đi kèm RVT. [Hướng dẫn BIM](core/converters/revit/README.md)
+- **Database** — SQLite và Access giữ luồng hiện có. ESE đọc bảng/bản ghi bằng `pyesedb`, hoặc gọi `esedbexport` nếu có trong PATH/`SILVER_ESEDBEXPORT`. Berkeley DB đọc cặp khóa/giá trị bằng package `berkeleydb`, LevelDB đọc bản sao tạm của thư mục qua `plyvel`, còn RocksDB mở thư mục ở chế độ chỉ đọc qua `rocksdict`. Tệp `.ldb`/`.sst` thành phần chỉ ghi metadata; bản ghi `CURRENT` đại diện cho toàn bộ kho để tránh trích xuất lặp. Giá trị nhị phân nhỏ được mã hóa Base64, giá trị lớn chỉ ghi kích thước và SHA-256. Các bộ đọc giới hạn số bản ghi qua biến môi trường `SILVER_ESE_MAX_RECORDS`, `SILVER_BERKELEY_MAX_RECORDS`, `SILVER_KEYVALUE_MAX_RECORDS`; snapshot LevelDB mặc định tối đa 2 GiB, chỉnh bằng `SILVER_LEVELDB_SNAPSHOT_LIMIT_BYTES`. `.edb` được phân biệt giữa ESE và ETABS bằng header.
+
+Để bật trích xuất bảng Access, cài Microsoft Access Database Engine ODBC driver có cùng kiến trúc 32/64-bit với Python, rồi cài phần phụ thuộc Python:
+
+```powershell
+& $silverPython -m pip install --user 'pyodbc>=5,<6'
+```
+
+Các engine database khác là tùy chọn. Cài từng package phù hợp với loại dữ liệu và môi trường Python đang chạy app:
+
+```powershell
+& $silverPython -m pip install --user 'berkeleydb>=18.1.8,<19'
+& $silverPython -m pip install --user 'plyvel>=1.5,<2'
+& $silverPython -m pip install --user 'rocksdict>=0.3,<1'
+```
+
+`plyvel`/`berkeleydb` có thể cần thư viện native phù hợp với Windows và phiên bản Python. Nếu package không cài được, app vẫn chạy và ghi metadata kèm thông báo thiếu reader. `pyesedb` thuộc dự án libesedb, thường cần bản build/binding khớp Python và Windows. Nếu dùng `esedbexport`, cài bộ công cụ libesedb rồi đặt chương trình trong PATH hoặc gán `$env:SILVER_ESEDBEXPORT` tới executable. Khi thiếu cả hai, ESE chỉ ghi metadata. Không cài package bằng một lệnh chung nếu máy không cần cả ba engine.
+- **Revit và IFC** — RVT được đọc trực tiếp bằng binding `rvt-rs` (metadata và phần tử giải mã được, theo phiên bản); IFC được đọc trực tiếp bằng IfcOpenShell. Cài bộ đọc RVT bằng `& $silverPython -m pip install --user 'rvt>=0.29,<0.30'`. [Hướng dẫn BIM](core/converters/revit/README.md)
 
 ## Chạy bằng Python
 

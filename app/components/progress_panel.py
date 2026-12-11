@@ -7,6 +7,8 @@ from PySide6.QtWidgets import QLabel, QProgressBar, QVBoxLayout, QWidget
 class ProgressPanel(QWidget):
     def __init__(self):
         super().__init__()
+        self.setObjectName("jobProgress")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.status = QLabel("Sẵn sàng")
         self.status.setObjectName("status")
         self.bar = QProgressBar()
@@ -17,6 +19,7 @@ class ProgressPanel(QWidget):
         self.project_state = None
         self.project_start = 0
         self.count = QLabel()
+        self.count.setObjectName("progressCount")
         self.project = QLabel()
         self.project.setTextFormat(Qt.TextFormat.PlainText)
         self.project.setWordWrap(True)
@@ -36,7 +39,7 @@ class ProgressPanel(QWidget):
         self.ai_file.setTextFormat(Qt.TextFormat.PlainText)
         self.ai_file.setWordWrap(True)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(12, 10, 12, 10)
         layout.addWidget(self.status)
         layout.addWidget(self.count)
         layout.addWidget(self.bar)
@@ -125,7 +128,7 @@ class ProgressPanel(QWidget):
             self.folder.clear()
             self.ai_file.clear()
             self.show_destination(data.get("path"), "Đích xuất")
-            self.current.setText("Đang ghi báo cáo và tạo gói upload_ready…")
+            self.current.setText("Đang tổng hợp bản ghi và báo cáo lỗi…")
 
     def show_destination(self, path, title="Đang ghi", target=None):
         self.destination.setText(f"{title}: {PureWindowsPath(path).name}" if path else "")

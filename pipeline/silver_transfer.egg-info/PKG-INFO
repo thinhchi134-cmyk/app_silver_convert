@@ -1,0 +1,32 @@
+Metadata-Version: 2.4
+Name: silver-transfer
+Version: 0.1.0
+Requires-Python: >=3.10
+Requires-Dist: Pillow<13,>=10
+Requires-Dist: fonttools<5,>=4
+Requires-Dist: PyMuPDF<2,>=1.24
+Requires-Dist: python-pptx<2,>=1
+Requires-Dist: python-docx<2,>=1.1
+Requires-Dist: openpyxl<4,>=3.1
+Requires-Dist: pyarrow<24,>=17
+Requires-Dist: defusedxml<1,>=0.7.1
+Requires-Dist: py7zr<2,>=1.1.4
+Requires-Dist: rarfile<5,>=4
+Requires-Dist: numpy<3,>=1.26
+Provides-Extra: recovery
+Requires-Dist: resvg-py<1,>=0.5; extra == "recovery"
+Requires-Dist: ezdxf<2,>=1.3; extra == "recovery"
+Provides-Extra: large-images
+Requires-Dist: pyvips[binary]; extra == "large-images"
+Provides-Extra: bim
+Requires-Dist: ifcopenshell<1,>=0.8; extra == "bim"
+Provides-Extra: office-technical
+Requires-Dist: scipy; extra == "office-technical"
+Requires-Dist: extract-msg; extra == "office-technical"
+Requires-Dist: mpxj; extra == "office-technical"
+Provides-Extra: file-metadata
+Requires-Dist: oletools<1,>=0.60; extra == "file-metadata"
+Requires-Dist: pylnk3<1,>=0.4; extra == "file-metadata"
+Provides-Extra: ocr-local
+Requires-Dist: paddleocr<4,>=3.3; extra == "ocr-local"
+Requires-Dist: paddlepaddle<4,>=3.2; extra == "ocr-local"

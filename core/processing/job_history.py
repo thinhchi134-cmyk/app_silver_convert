@@ -38,7 +38,7 @@ def lock_job(output):
             msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def find_previous_job(data, raw, template, project):
+def find_previous_job(data, raw, template, project, *, test_limit=None):
     matches = []
     for path in (data / "jobs").glob("*/checkpoint.json"):
         try:
@@ -46,6 +46,8 @@ def find_previous_job(data, raw, template, project):
             if state["status"] not in {"running", "paused", "interrupted"}:
                 continue
             settings = state["settings"]
+            if settings.get("test_limit") != test_limit:
+                continue
             if path_key(settings["raw_root"]) != path_key(raw):
                 continue
             if template:

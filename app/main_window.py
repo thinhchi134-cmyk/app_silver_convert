@@ -11,6 +11,7 @@ from app.pages.export_page import ExportPage
 from app.pages.input_page import InputPage
 from app.pages.processing_page import ProcessingPage
 from app.pages.source_page import SourcePage
+from app.theme import STYLE
 from app.workers.processing_worker import ProcessingWorker
 from core.processing.pause import FILE_PAUSE_REQUEST, PAUSE_REQUEST, PAUSED_EXIT_CODE
 from core.processing.job_state import output_folder_name
@@ -19,37 +20,12 @@ from core.processing.job_history import checkpoint_path, find_previous_job
 
 ROOT = Path(__file__).resolve().parents[1]
 
-STYLE = """
-QMainWindow, QWidget#workspace { background: #edf2f7; color: #17273b; }
-QWidget { font-family: "Segoe UI"; font-size: 14px; }
-QFrame#header { background: #142a3c; border-radius: 12px; }
-QLabel#title { color: #ffffff; font-size: 28px; font-weight: 700; }
-QLabel#subtitle { color: #c4d7e6; }
-QFrame#card { background: white; border: 1px solid #d9e2ec; border-radius: 12px; }
-QLabel#section { font-size: 17px; font-weight: 700; color: #142a3c; }
-QLabel#status { color: #17675c; font-weight: 600; }
-QLineEdit, QComboBox, QPushButton {
-    min-height: 34px; border: 1px solid #c6d4e2; border-radius: 6px; padding: 0 10px;
-    background: white; color: #17273b;
-}
-QLineEdit:focus, QComboBox:focus { border-color: #168679; }
-QPushButton:hover { background: #e5f0f4; }
-QPushButton:checked { background: #d9eeeb; border-color: #168679; color: #135d53; font-weight: 700; }
-QPushButton#run { background: #08776b; border-color: #08776b; color: white; font-weight: 700; }
-QPushButton#run:hover { background: #06665c; }
-QPushButton:disabled, QPushButton#run:disabled { background: #ecf0f4; color: #596978; border-color: #d9e2ec; }
-QPlainTextEdit { background: #122536; color: #deebf2; border-radius: 7px; padding: 10px; font-family: Consolas; }
-QProgressBar { background: #dce8ed; border: none; border-radius: 3px; max-height: 6px; }
-QProgressBar::chunk { background: #168679; border-radius: 3px; }
-"""
-
-
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Silver Extract")
-        self.resize(960, 750)
-        self.setMinimumSize(700, 680)
+        self.resize(1220, 780)
+        self.setMinimumSize(940, 700)
         self.setStyleSheet(STYLE)
 
         self.output = None
@@ -61,24 +37,32 @@ class MainWindow(QMainWindow):
         workspace = QWidget()
         workspace.setObjectName("workspace")
         self.setCentralWidget(workspace)
-        layout = QVBoxLayout(workspace)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(14)
+        layout = QHBoxLayout(workspace)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        header = QFrame()
-        header.setObjectName("header")
-        heading = QVBoxLayout(header)
-        heading.setContentsMargins(20, 16, 20, 16)
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(192)
+        navigation = QVBoxLayout(sidebar)
+        navigation.setContentsMargins(14, 22, 14, 18)
+        navigation.setSpacing(8)
         title = QLabel("Silver Extract")
         title.setObjectName("title")
-        subtitle = QLabel("Trích xuất tài liệu dự án và tạo gói upload_ready")
+        subtitle = QLabel("Trích xuất tài liệu và tạo gói upload_ready")
         subtitle.setObjectName("subtitle")
-        heading.addWidget(title)
-        heading.addWidget(subtitle)
-        layout.addWidget(header)
+        subtitle.setWordWrap(True)
+        navigation.addWidget(title)
+        navigation.addWidget(subtitle)
+        navigation.addSpacing(16)
+        layout.addWidget(sidebar)
+
+        body = QVBoxLayout()
+        body.setContentsMargins(22, 20, 22, 20)
+        layout.addLayout(body, 1)
 
         self.source_page = SourcePage(lambda: self.show_page(1))
-        self.input_page = InputPage(lambda: self.show_page(0), lambda: self.show_page(2))
+        self.input_page = InputPage(lambda: self.show_page(0), lambda: self.show_page(2), self.source_page.source_path)
         self.processing_page = ProcessingPage(
             lambda: self.show_page(1), lambda: self.show_page(3), self.run, self.resume, self.pause,
             lambda: self.pause(after_file=True), self.abort,
@@ -92,7 +76,6 @@ class MainWindow(QMainWindow):
         self.worker.process.started.connect(lambda: self.processing_page.abort_button.setEnabled(True))
         self.worker.abort_failed.connect(self.abort_failed)
 
-        navigation = QHBoxLayout()
         self.tabs = []
         self.pages = QStackedWidget()
         for index, (name, page) in enumerate((
@@ -101,14 +84,15 @@ class MainWindow(QMainWindow):
             ("Xử lý", self.processing_page),
             ("Xuất kết quả", self.export_page),
         )):
-            button = QPushButton(name)
+            button = QPushButton(f"{index + 1:02}   {name}")
+            button.setObjectName("step")
             button.setCheckable(True)
             button.clicked.connect(lambda checked=False, target=index: self.show_page(target))
-            navigation.addWidget(button, 1)
+            navigation.addWidget(button)
             self.tabs.append(button)
             self.pages.addWidget(page)
-        layout.addLayout(navigation)
-        layout.addWidget(self.pages, 1)
+        navigation.addStretch()
+        body.addWidget(self.pages, 1)
         self.show_page(0)
 
     def show_page(self, index):
@@ -188,10 +172,13 @@ class MainWindow(QMainWindow):
         if resume_folder is not None:
             self.resume_saved(resume_folder)
             return
-        template = self.input_page.template.text()
-        project = self.input_page.project.text().strip()
+        test_limit = self.input_page.test_limit.value() if self.input_page.test_mode.isChecked() else None
+        template = "" if test_limit is not None else self.input_page.template.text()
+        project = "extractor-test" if test_limit is not None else self.input_page.project.text().strip()
         source = self.source_page.source_path()
         destination = self.export_page.destination.text()
+        export_cad_images = self.export_page.export_cad_images.isChecked()
+        cad_images_dir = self.export_page.cad_images_destination.text()
         python = self.input_page.python.text()
         oda = self.input_page.oda.text()
         archive_temp_dir = self.input_page.archive_temp_dir.text()
@@ -201,6 +188,7 @@ class MainWindow(QMainWindow):
             (Path(template).is_file() if template else bool(project), "Chọn template JSONL hoặc nhập mã dự án để quét."),
             (source and Path(source).is_dir(), "Chọn thư mục tài liệu gốc."),
             (destination and not Path(destination).is_file(), "Chọn thư mục lưu kết quả."),
+            (not export_cad_images or (cad_images_dir and Path(cad_images_dir).is_dir()), "Chọn thư mục lưu ảnh CAD."),
             (python and Path(python).is_file(), "Chọn python.exe của môi trường Silver."),
             (not oda or Path(oda).is_file(), "Kiểm tra đường dẫn đến ODAFileConverter.exe."),
             (not archive_temp_dir or Path(archive_temp_dir).is_dir(), "Chọn thư mục giải nén tạm đã tồn tại."),
@@ -212,7 +200,7 @@ class MainWindow(QMainWindow):
 
         raw_path = Path(source).resolve()
         template_path = Path(template).resolve() if template else None
-        previous = find_previous_job(ROOT / "data", raw_path, template_path, project)
+        previous = find_previous_job(ROOT / "data", raw_path, template_path, project, test_limit=test_limit)
         if previous:
             folder, state = previous
             dialog = QMessageBox(self)
@@ -230,6 +218,8 @@ class MainWindow(QMainWindow):
                 return
 
         timestamp = output_folder_name(datetime.now(timezone.utc))
+        if test_limit is not None:
+            timestamp = timestamp.replace("silver-batches-", "silver-test-", 1)
         self.output = Path(destination).resolve() / timestamp
         self.paused_output = None
         self.processing_page.start_job()
@@ -240,8 +230,12 @@ class MainWindow(QMainWindow):
             tesseract=Path(tesseract).resolve() if tesseract else None, languages=languages,
             project=project,
             archive_temp_dir=Path(archive_temp_dir).resolve() if archive_temp_dir else None,
+            cad_images_dir=Path(cad_images_dir).resolve() if export_cad_images else None,
+            export_ifc_elements=self.export_page.export_ifc_elements.isChecked(),
+            cad_unicode_debug=self.export_page.cad_unicode_debug.isChecked(),
             vlm=self.input_page.vlm.isChecked(), vlm_model=self.input_page.vlm_model.text().strip(),
             vlm_limit=self.input_page.vlm_mode.currentData(),
+            test_limit=test_limit,
         )
 
     def open_saved_export(self):
@@ -301,7 +295,13 @@ class MainWindow(QMainWindow):
             self.paused_output = None
             self.processing_page.finish_job("Đã xử lý xong", success=True)
             ready = self.output / "upload_ready"
-            message = f"Gói upload_ready đã sẵn sàng tại {ready}" if ready.is_dir() else f"Kết quả tại {self.output}"
+            preview = self.output / "output.jsonl"
+            if ready.is_dir():
+                message = f"Gói upload_ready đã sẵn sàng tại {ready}"
+            elif preview.is_file():
+                message = f"Kết quả chạy thử: {preview}"
+            else:
+                message = f"Kết quả tại {self.output}"
             self.export_page.update_result(message, self.output)
             self.show_page(3)
         else:

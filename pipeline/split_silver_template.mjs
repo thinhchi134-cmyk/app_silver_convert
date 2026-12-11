@@ -12,8 +12,9 @@ if (!templateArg || !outputArg || !Number.isInteger(limit) || limit < 1 || limit
 }
 
 const routes = [
-  ['anh-ocr', '.jpg .jpeg .png .webp .bmp .tif .tiff .gif .jfif'],
+  ['anh-ocr', '.jpg .jpeg .png .webp .bmp .tif .tiff .gif .jfif .ico .psd .emf .eps'],
   ['pdf', '.pdf'],
+  ['xps', '.xps'],
   ['word-docx', '.docx'],
   ['word-doc-chuyen-doi', '.doc'],
   ['bang-tinh', '.xlsx .xlsm .csv .tsv'],
@@ -21,13 +22,34 @@ const routes = [
   ['slide-pptx', '.pptx'],
   ['slide-ppt-chuyen-doi', '.ppt'],
   ['cad-dwg', '.dwg'],
+  ['cad-dwg-doi-duoi', '.2pm .5pm'],
+  ['cad-dxf', '.dxf'],
+  ['cad-mau', '.dwt .dst'],
+  ['cad-tai-nguyen', '.pcp .pc3 .ctb .stb .lin .pat .shx .fmp'],
+  ['cad-vba', '.dvb'],
+  ['nhat-ky-ky-thuat', '.err .wrn .slog .tlog .lst'],
+  ['tep-tam-sao-luu', '.tmp .ebk .fbk .sbk'],
+  ['phan-mem', '.exe .dll'],
+  ['loi-tat', '.lnk .mas'],
+  ['video', '.mp4'],
   ['bim-revit', '.rvt'],
   ['bim-ifc', '.ifc'],
-  ['co-so-du-lieu', '.db .sqlite .sqlite3'],
+  ['ky-thuat-dwf', '.dwf .dwfx'],
+  ['bim-revit-thu-vien', '.rfa .rte'],
+  ['cad-mo-hinh', '.dgn .skp'],
+  ['mo-hinh-tinh-toan', '.edb .fdb .sdb .mcdx .cpt .mshx .sco'],
+  ['van-ban-tinh-toan', '.$et .$2k .s2k'],
+  ['deepex', '.deep .deepr'],
+  ['matlab', '.m .asv .fig'],
+  ['mathcad', '.xmcd'],
+  ['email-outlook', '.msg'],
+  ['tien-do-project', '.mpp'],
+  ['co-so-du-lieu', '.db .sqlite .sqlite3 .mdb .accdb .ldb .sst .leveldb .rocksdb'],
   ['do-hoa-svg', '.svg'],
   ['illustrator-ai', '.ai'],
   ['archive', '.zip .rar .7z'],
-  ['van-ban', '.txt .md .log .json .yaml .yml .xml .html .htm .py .sql'],
+  ['font', '.ttf .otf .ttc'],
+  ['van-ban', '.txt .md .log .json .yaml .yml .xml .html .htm .py .sql .lsp .f2k .e2k .js .css .bat .cmd .ps1 .c .h .cpp .cs .java .ts .sh .ini .cfg'],
 ];
 const routeByExtension = new Map(routes.flatMap(([route, extensions]) =>
   extensions.split(' ').map(extension => [extension, route])));
@@ -37,6 +59,7 @@ const routeOrder = new Map([...routes.map(([name]) => name), 'can-phan-loai']
 function processingGroup(filePath) {
   // Chuẩn hóa tên tệp có ghi chú theo cùng quy tắc với bộ đọc Silver.
   const name = filePath.replace(/\s+\((?:unidentified image|unknown file|unidentified file)\)$/i, '').trim();
+  if (win32.basename(name).toLowerCase() === 'current') return 'co-so-du-lieu';
   return routeByExtension.get(extname(name).toLowerCase()) ?? 'can-phan-loai';
 }
 

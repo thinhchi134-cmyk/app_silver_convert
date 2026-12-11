@@ -53,12 +53,19 @@ def merge(base, destination, sources):
                         if not normalized or (page, normalized) in seen:
                             continue
                         seen.add((page, normalized))
+                        provenance = {"stage": stage, "chunk_id": item["chunk_id"]}
+                        if item.get("verified_encoding"):
+                            provenance["verified_encoding"] = item["verified_encoding"]
+                        if item.get("cad_text_styles"):
+                            provenance["cad_text_styles"] = item["cad_text_styles"]
+                        if item.get("cad_font"):
+                            provenance["cad_font"] = item["cad_font"]
                         chunks.append({
                             "chunk_no": len(chunks) + 1,
                             "page_number": page,
                             "section_title": item.get("locator"),
                             "content": part,
-                            "provenance": {"stage": stage, "chunk_id": item["chunk_id"]},
+                            "provenance": provenance,
                         })
                 extension = PureWindowsPath(row.get("file_name") or "").suffix.lower()
                 if extension in {".svg", ".dwg", ".ai"}:

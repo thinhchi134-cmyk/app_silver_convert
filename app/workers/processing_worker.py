@@ -39,17 +39,26 @@ class ProcessingWorker(QObject):
 
     def start(self, python, template, raw_root, output, device, oda, *,
               tesseract=None, languages="vie+eng", project=None,
-              vlm=False, vlm_model="", vlm_limit=30, archive_temp_dir=None):
+              vlm=False, vlm_model="", vlm_limit=30, archive_temp_dir=None, test_limit=None,
+              cad_images_dir=None, export_ifc_elements=False, cad_unicode_debug=False):
         args = [
             "-u", "-m", "core.processing.pipeline",
             "--raw-root", str(raw_root),
             "--output", str(output), "--ocr-device", device,
         ]
         args.extend(["--template", str(template)] if template else ["--project", project])
+        if test_limit is not None:
+            args.extend(["--test-limit", str(test_limit)])
         if oda:
             args.extend(["--oda-path", str(oda)])
         if archive_temp_dir:
             args.extend(["--archive-temp-dir", str(archive_temp_dir)])
+        if cad_images_dir:
+            args.extend(["--cad-images-dir", str(cad_images_dir)])
+        if export_ifc_elements:
+            args.append("--export-ifc-elements")
+        if cad_unicode_debug:
+            args.append("--cad-unicode-debug")
         if tesseract:
             args.extend(["--tesseract-path", str(tesseract), "--tesseract-languages", languages])
         if vlm:
