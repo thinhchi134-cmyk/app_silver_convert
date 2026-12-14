@@ -425,6 +425,66 @@ def _candidate_score(metrics: dict) -> int:
     )
 
 
+_KNOWN_DAMAGE = {
+    "TRAÀN THAÏCH CAO": "TRẦN THẠCH CAO", "MAËT BAÈNG": "MẶT BẰNG",
+    "PHOØNG KHAÙCH": "PHÒNG KHÁCH", "ÑIEÄN CHIEÁU SAÙNG": "ĐIỆN CHIẾU SÁNG",
+    "THOÁNG KEÂ": "THỐNG KÊ", "THEÙP COÄT": "THÉP CỘT",
+    "THUYEÁT MINH": "THUYẾT MINH", "THIEÁT KEÁ": "THIẾT KẾ",
+    "CÔ SÔÛ": "CƠ SỞ", "COÂNG TRÌNH": "CÔNG TRÌNH",
+    "SAÂN VAÄN ÑOÄNG": "SÂN VẬN ĐỘNG", "BiӇu ÿӗ tѭѫng tác": "Biểu đồ tương tác",
+    "PHAÀN": "PHẦN", "TÍNH TOAÙN": "TÍNH TOÁN", "KHAÙN ÑAØI": "KHÁN ĐÀI",
+    "TAÛI TROÏNG": "TẢI TRỌNG", "GIOÙ": "GIÓ", "KHAÛO SAÙT": "KHẢO SÁT",
+    "TROÏNG TAÂM": "TRỌNG TÂM", "MOÙNG BAÊNG": "MÓNG BĂNG",
+    "LÖÏC VEÀ": "LỰC VỀ", "Ñoä saâu": "Độ sâu", "Heä soá": "Hệ số",
+    "Goùc ma saùt ñaát": "Góc ma sát đất", "Ma saùt beân coïc": "Ma sát bên cọc",
+    "Söùc choáng": "Sức chống", "coïc ñoùng": "cọc đóng", "coïc oáng": "cọc ống",
+}
+_DAMAGED_PHRASE = re.compile(
+    r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(_KNOWN_DAMAGE, key=len, reverse=True))) + r")(?!\w)"
+)
+_LOCKED = re.compile(
+    r"(?im)^(?:[A-Z]{1,3}\d+:\s*)?[ \t]*=[^\n]*|(?:https?://|[A-Z]:\\|\\\\)\S+"
+    r"|\b(?:TCVN|QCVN|ISO|ASTM)\s+[\w.:/-]+|\S*\d\S*|%%[A-Za-z]"
+)
+
+
+def _cad_symbols(text):
+    symbols = {"c": "Ø", "d": "°", "p": "±"}
+    return _CAD_ESCAPE.sub(lambda m: symbols[m[0][-1].lower()], text)
+
+
+def _safe_change(raw, corrected, cad):
+    if cad:
+        raw = _cad_symbols(raw)
+    raw = unicodedata.normalize("NFC", raw)
+    corrected = unicodedata.normalize("NFC", corrected)
+    return (_LOCKED.findall(raw) == _LOCKED.findall(corrected)
+            and _text_invariants_match(raw, corrected))
+
+
+def _context_repair(text, stage):
+    if stage == "ocr":
+        text = re.sub(r"\bCa đi(?=\s+\d+(?:\s*-\s*\d+)?\s+cánh\b)", "Cửa đi", text)
+        text = re.sub(r"\bCông trinh(?=\s*:)", "Công trình", text)
+        text = re.sub(r"\bMÔ TÁ(?=\s*-\s*Description\b)", "MÔ TẢ", text)
+    if stage in {"ocr", "pdf_text"}:
+        text = re.sub(r"\b([Kk]) +t +q(?:uả| +ả) +(?:tín +toán|ính +oán)\b",
+                      lambda m: m[1] + "ết quả tính toán", text)
+        text = re.sub(r"(?<=kết quả tính toán như) +au(?=\s*:)", " sau", text, flags=re.I)
+    return text
+
+
+def _repair_fragments(text):
+    pieces = []
+    start = 0
+    for match in _LOCKED.finditer(text):
+        pieces.append(_DAMAGED_PHRASE.sub(lambda m: _KNOWN_DAMAGE[m[0]], text[start:match.start()]))
+        pieces.append(match[0])
+        start = match.end()
+    pieces.append(_DAMAGED_PHRASE.sub(lambda m: _KNOWN_DAMAGE[m[0]], text[start:]))
+    return "".join(pieces)
+
+
 def _source_repair(text: str, provenance: dict) -> tuple[str, list[str], dict]:
     """Score independent encoding candidates; preserve raw when evidence is weak."""
     diagnostics = {
@@ -440,6 +500,10 @@ def _source_repair(text: str, provenance: dict) -> tuple[str, list[str], dict]:
         "confidence": 0.0,
     }
 
+    local = _repair_fragments(text)
+    if local != text and _text_invariants_match(text, local):
+        diagnostics.update(selected_candidate="known_damaged_phrases", accepted=True)
+        return local, ["known_damaged_phrases"], diagnostics
     # Generate independent UTF-8 recovery depths. Later selection compares
     # candidates instead of blindly applying repeated decoding passes.
     layers = [(text, 0)]
@@ -466,6 +530,9 @@ def _source_repair(text: str, provenance: dict) -> tuple[str, list[str], dict]:
 
     encoding = str(provenance.get("verified_encoding", "")).casefold()
     if encoding in {"tcvn3", "vni"}:
+        if not (_suspicious_legacy_cad_words(text) or _BROKEN_VIETNAMESE.search(text)
+                or _MOJIBAKE.search(text) or (encoding == "tcvn3" and re.search(r"[µ¸¶·¹®§]", text))):
+            return text, [], diagnostics
         source, depth = layers[-1]
         if encoding == "tcvn3":
             mapped = source.translate(_TCVN3_MAP)
@@ -587,6 +654,11 @@ def _edit_distance(first: str, second: str) -> int:
 def _dictionary_suggestions(text: str) -> list[dict]:
     """Record close construction-term candidates for OCR review; do not auto-edit."""
     suggestions: list[dict] = []
+    for match in re.finditer(r"\b(?:RAY NHM TRN|LUÓI NHA XÉP)\b", text):
+        candidate = {"RAY NHM TRN": "RAY NHÔM TRÊN", "LUÓI NHA XÉP": "LƯỚI NHỰA XẾP"}[match[0]]
+        suggestions.append({"raw": match[0], "candidate": candidate,
+                            "distance": _edit_distance(match[0], candidate),
+                            "start": match.start(), "end": match.end(), "review_only": True})
     for match in re.finditer(r"[^\W\d_]+(?: [^\W\d_]+){1,2}", text):
         original = match.group(0)
         normalized = original.upper()
@@ -704,6 +776,7 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
         stream.write(json.dumps(item, ensure_ascii=False))
         debug_record_count += 1
 
+    review_fonts = Counter()
     with silver.open(encoding="utf-8-sig") as source, \
             temp_path.open("w", encoding="utf-8", newline="\n") as output, \
             debug_temp_path.open("w", encoding="utf-8", newline="\n") as debug:
@@ -726,6 +799,8 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                 provenance = chunk.get("provenance") or {}
                 if not isinstance(provenance, dict):
                     provenance = {}
+                if provenance.get("stage") == "cad_proxy_inventory":
+                    continue
                 eligible = (
                     extension in {
                         ".dwg", ".bak", ".dxf", ".pdf", ".xps",
@@ -733,6 +808,7 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                         ".ppt", ".pptx", ".txt", ".csv", ".rtf",
                         ".odt", ".ods", ".odp", ".xml", ".html", ".htm",
                         ".json", ".md", ".log",
+                        ".zip", ".rar", ".7z", ".tmp",
                     }
                     or (provenance.get("stage") == "ocr"
                         and provenance.get("coordinate_space") == "image_pixels")
@@ -740,8 +816,32 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                 if not eligible:
                     continue
                 eligible_chunks += 1
+                stage = provenance.get("stage")
+                is_cad = stage == "cad_dxf" or (stage == "auto-convert" and extension in {".dwg", ".dxf"}) or bool(provenance.get("cad_font"))
                 source_text, source_rules, encoding_analysis = _source_repair(raw, provenance)
+                contextual = _context_repair(source_text, stage)
+                if contextual != source_text and _safe_change(raw, contextual, is_cad):
+                    source_text = contextual
+                    source_rules.append("contextual_phrase")
+                exact = "known_damaged_phrases" in source_rules
+                if extension in {".zip", ".rar", ".7z", ".tmp"} and not exact:
+                    source_text, source_rules = raw, []
                 issues = _issue_codes(raw)
+                if "contextual_phrase" in source_rules:
+                    issues.append("contextual_phrase")
+                if exact:
+                    issues.append("known_damaged_phrases")
+                fonts = set()
+                cad = provenance.get("cad_font") or {}
+                if cad.get("font") and not provenance.get("verified_encoding"):
+                    fonts.add(cad["font"])
+                for font in provenance.get("pdf_font_info") or []:
+                    if not font.get("legacy_encoding") and not font.get("has_to_unicode"):
+                        fonts.add(font.get("name") or "unknown")
+                if fonts and (issues or provenance.get("pdf_text_issues") or cad.get("font_available") is False):
+                    review_fonts.update(fonts)
+                    encoding_analysis["fonts_to_review"] = sorted(fonts)
+                    issues.append("font_review")
                 for pdf_issue in provenance.get("pdf_text_issues", []):
                     if pdf_issue == "legacy_font_without_to_unicode":
                         issues.append("possible_legacy_font")
@@ -761,6 +861,11 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                 # Encoding selection has already happened above; a second
                 # UTF-8 recovery here could damage the selected VNI result.
                 rule_text, rules = repair_rules(source_text, repair_encoding=False)
+                if exact or extension in {".zip", ".rar", ".7z", ".tmp"}:
+                    rule_text, rules = source_text, []
+                    if is_cad and _CAD_ESCAPE.search(source_text):
+                        rule_text = _cad_symbols(source_text)
+                        rules.append("cad_symbols")
                 rules = source_rules + rules
                 rule_changed += rule_text != raw
                 remaining_issues = _issue_codes(rule_text)
@@ -771,7 +876,10 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                     "mojibake", "control_characters", "replacement_character",
                     "possible_ocr_noise",
                 }
-                can_proofread = bool(model and (remaining_issues or dictionary_suggestions)
+                can_proofread = bool(model and not exact and not fonts
+                                     and not any(item.get("review_only") for item in dictionary_suggestions)
+                                     and extension not in {".zip", ".rar", ".7z", ".tmp"}
+                                     and (remaining_issues or dictionary_suggestions)
                                      and not blocked_issues.intersection(remaining_issues))
                 if not suspicious and not rules:
                     write_debug_record(debug, {
@@ -854,13 +962,22 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
 
                 final_issues = _issue_codes(corrected)
                 critical_remaining = blocked_issues.intersection(final_issues)
-                if critical_remaining and corrected != raw:
+                if corrected != raw and (
+                    not _safe_change(raw, corrected, is_cad)
+                    or (critical_remaining and not exact)
+                    or (fonts and not exact and "inferred_vni_mapping" in rules
+                        and len(encoding_analysis.get("vni_phrase_hits_after", [])) < 2)
+                    or (not exact and any(term in raw and corrected.count(term) < raw.count(term)
+                                          for term in _BUILDING_TERMS))
+                ):
                     # Never publish a partial font/encoding repair as clean
                     # Silver text. Keep the attempted result in debug only.
                     corrected = raw
                     final_issues = _issue_codes(raw)
                     confidence = 0.0
                     decision = "raw_retained_unresolved_encoding"
+                if dictionary_suggestions and corrected == raw:
+                    final_issues.append("construction_term_suggestion")
                 unresolved += bool(final_issues)
 
                 write_debug_record(debug, {
@@ -906,6 +1023,7 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
             "unresolved": unresolved,
             "rule_changed": rule_changed,
             "issues": dict(issue_counts),
+            "fonts_to_review": dict(review_fonts.most_common()),
         }
         debug.write("\n],\"summary\":" + json.dumps(summary, ensure_ascii=False, indent=2) + "}\n")
 

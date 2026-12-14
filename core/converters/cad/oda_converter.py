@@ -202,6 +202,9 @@ def dxf_extract(path, *, include_entity_handles=False):
     meta={'layers':[l.dxf.name for l in doc.layers], 'entity_counts':dict(counts), 'block_names':sorted(set(blocks))[:5000], 'total_entities':sum(counts.values()), 'proxy_entity_count':proxy_entity_count, 'proxy_graphics_count':proxy_graphics_count, 'text_styles':text_styles, 'font_summary':meta_font_summary, 'text_segments':segments}
     if all_styles_verified and len(encodings)==1:
         meta['verified_encoding']=next(iter(encodings))
+    from core.converters.cad.proxy_inventory import inventory_proxy_classes
+
+    meta["proxy_classes"] = inventory_proxy_classes(doc)
     return meta,'\n'.join(filter(None,labels))[:300000]
 # chuyển đổi file DWG sang DXF sử dụng ODA File Converter.
 def dwg_convert(src, output, oda, version='ACAD2018', timeout=180):
@@ -332,6 +335,16 @@ def read_dxf_modelspace(path, *, source_format="DXF", source_name=None):
             "page_number": None,
             "provenance": provenance,
         })
+    proxy_classes = metadata["proxy_classes"]
+    if proxy_classes:
+        applications = sorted({row["application"] for row in proxy_classes if row["application"]})
+        detail += " Proxy applications: " + (", ".join(applications) or "unknown") + "."
+        chunks.append({
+            "content": json.dumps(proxy_classes, ensure_ascii=False),
+            "section_title": "DXF proxy class inventory",
+            "page_number": None,
+            "provenance": {"stage": "cad_proxy_inventory"},
+        })
     return chunks, None, detail, "PARTIAL" if chunks else "METADATA_ONLY", False
 
 
@@ -382,6 +395,16 @@ def main(argv=None):
                     # duplicating large content inside results.jsonl metadata.
                     compact_meta = {key: value for key, value in meta.items() if key != 'text_segments'}
                     rec.update(status='SUCCESS',metadata={**compact_meta,**conv},converted_path=str(dxf))
+                    if meta.get("proxy_classes"):
+                        put(txt, {
+                            "document_id": uid,
+                            "version_id": row.get("version_id"),
+                            "chunk_id": f"{uid}:dxf:proxy-inventory",
+                            "content": json.dumps(meta["proxy_classes"], ensure_ascii=False),
+                            "source_path": str(src),
+                            "locator": "DXF proxy class inventory",
+                            "cad_proxy_inventory": True,
+                        })
                     if conv.get("preview_path"):
                         put(previews, {
                             "document_id": uid, "version_id": row.get("version_id"),

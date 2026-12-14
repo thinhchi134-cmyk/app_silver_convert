@@ -139,6 +139,14 @@ def main_build(args):
         chunk_list = [] if status == 'HASH_MISMATCH' else r.get('chunks') or []
         if not chunk_list:
             chunk_list = [{'content': '', 'page_number': None}]
+        search_title = title
+        codes = r.get("proposed_label_codes")
+        if isinstance(codes, list) and codes:
+            from core.processing.proposed_labels import IMAGE_SEARCH_TERMS
+
+            search_title += " " + " ".join(
+                f"{code} {IMAGE_SEARCH_TERMS.get(code, '')}" for code in codes if isinstance(code, str)
+            )
         for i, chunk in enumerate(chunk_list):
             if not isinstance(chunk, dict):
                 continue
@@ -146,7 +154,8 @@ def main_build(args):
             ck = f'{asset_id}:{i}'
             conn.execute('INSERT INTO chunks VALUES (?,?,?,?)', (ck, asset_id, chunk.get('page_number'), content))
             conn.execute('INSERT INTO text_fts VALUES (?,?,?,?)',
-                         (ck, *(unicodedata.normalize('NFC', value) for value in (filename, title, content))))
+                         (ck, *(unicodedata.normalize('NFC', value) for value in (
+                             filename, search_title, content))))
             if content:
                 totals['text_chunks'] += 1
         if image_flag and path and status != 'HASH_MISMATCH':

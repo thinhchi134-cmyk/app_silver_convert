@@ -54,6 +54,8 @@ def merge(base, destination, sources):
                             continue
                         seen.add((page, normalized))
                         provenance = {"stage": stage, "chunk_id": item["chunk_id"]}
+                        if item.get("cad_proxy_inventory"):
+                            provenance["stage"] = "cad_proxy_inventory"
                         if item.get("verified_encoding"):
                             provenance["verified_encoding"] = item["verified_encoding"]
                         if item.get("cad_text_styles"):

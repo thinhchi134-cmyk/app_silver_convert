@@ -64,9 +64,12 @@ def _read_with_esedbexport(path, executable, max_records):
     records = tables = 0
     with TemporaryDirectory(prefix="silver-esedb-") as temporary:
         target = Path(temporary) / "tables"
+        source_copy = Path(temporary) / "input" / path.name
+        source_copy.parent.mkdir()
+        shutil.copyfile(path, source_copy)
         timeout = positive_env("SILVER_ESE_TIMEOUT_SECONDS", 900)
         completed = subprocess.run(
-            [executable, "-m", "tables", "-t", str(target), str(path)],
+            [executable, "-m", "tables", "-t", str(target), str(source_copy)],
             capture_output=True, text=True, errors="replace", timeout=timeout, check=False,
         )
         export_dir = Path(f"{target}.export")

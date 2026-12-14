@@ -40,7 +40,8 @@ class ProcessingWorker(QObject):
     def start(self, python, template, raw_root, output, device, oda, *,
               tesseract=None, languages="vie+eng", project=None,
               vlm=False, vlm_model="", vlm_limit=30, archive_temp_dir=None, test_limit=None,
-              cad_images_dir=None, export_ifc_elements=False, cad_unicode_debug=False):
+              cad_images_dir=None, export_ifc_elements=False, cad_unicode_debug=False,
+              verify_source=False, proposed_labels=False):
         args = [
             "-u", "-m", "core.processing.pipeline",
             "--raw-root", str(raw_root),
@@ -53,6 +54,10 @@ class ProcessingWorker(QObject):
             args.extend(["--oda-path", str(oda)])
         if archive_temp_dir:
             args.extend(["--archive-temp-dir", str(archive_temp_dir)])
+        if verify_source:
+            args.append("--verify-source")
+        if proposed_labels:
+            args.append("--proposed-labels")
         if cad_images_dir:
             args.extend(["--cad-images-dir", str(cad_images_dir)])
         if export_ifc_elements:

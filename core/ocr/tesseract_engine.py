@@ -40,13 +40,13 @@ class TesseractReader:
             errors="replace", check=True, timeout=60,
         )
 
-    def read(self, image):
+    def read(self, image, *, psm=3, languages=None, minimum=None):
         from core.ocr.ocr_router import Reading
 
         with TemporaryDirectory() as directory:
             path = Path(directory) / "tile.png"
             image.save(path)
-            result = self.command(str(path), "stdout", "-l", self.languages, "--psm", "3", "tsv")
+            result = self.command(str(path), "stdout", "-l", languages or self.languages, "--psm", str(psm), "tsv")
 
         lines = {}
         for row in csv.DictReader(StringIO(result.stdout), delimiter="\t", quoting=csv.QUOTE_NONE):
@@ -54,7 +54,7 @@ class TesseractReader:
             if row.get("level") != "5" or not text:
                 continue
             confidence = float(row["conf"]) / 100
-            if not self.minimum <= confidence <= 1:
+            if not (self.minimum if minimum is None else minimum) <= confidence <= 1:
                 continue
             left, top, width, height = (int(row[key]) for key in ("left", "top", "width", "height"))
             key = tuple(row[field] for field in ("page_num", "block_num", "par_num", "line_num"))

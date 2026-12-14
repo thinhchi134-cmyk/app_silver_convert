@@ -236,6 +236,8 @@ class MainWindow(QMainWindow):
             vlm=self.input_page.vlm.isChecked(), vlm_model=self.input_page.vlm_model.text().strip(),
             vlm_limit=self.input_page.vlm_mode.currentData(),
             test_limit=test_limit,
+            verify_source=self.input_page.verify_source.isChecked(),
+            proposed_labels=self.input_page.proposed_labels.isChecked(),
         )
 
     def open_saved_export(self):

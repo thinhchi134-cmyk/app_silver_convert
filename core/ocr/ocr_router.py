@@ -29,8 +29,8 @@ def add_arguments(parser):
 # hàm validate_arguments(parser, args) kiểm tra các đối số OCR đã được cung cấp. 
 #Nó đảm bảo rằng giá trị độ tin cậy tối thiểu nằm trong khoảng từ 0 đến 1 và nếu chế độ OCR là GPU, thì chế độ OCR phải là "paddle" hoặc "fallback". Nếu không, nó sẽ báo lỗi.
 def validate_arguments(parser, args):
-    if args.tesseract_path and args.ocr != "paddle":
-        parser.error("--tesseract-path requires --ocr paddle")
+    if args.tesseract_path and args.ocr not in {"paddle", "tesseract"}:
+        parser.error("--tesseract-path requires --ocr paddle or tesseract")
     if not 0 <= args.ocr_min_confidence <= 1:
         parser.error("--ocr-min-confidence must be between 0 and 1")
     if args.ocr_device == "gpu" and args.ocr not in {"paddle", "fallback"}:
@@ -130,18 +130,41 @@ class OCR:
                             raise
                         warnings.warn(f"Tesseract lỗi ở trang {page}, thử PaddleOCR: {error}", RuntimeWarning)
                         continue
-                    for reading in readings:
+                    replacements = {}
+                    if page is None and (isinstance(reader, PaddleReader) and self.pdf_reader
+                                         or reader.name.startswith("tesseract/")):
+                        reviewer = self.pdf_reader or reader
+                        from .line_review import review_lines, suspicious, vertical_lines
+                        valid = [r for r in readings if r.confidence >= getattr(reader, "minimum", self.minimum)
+                                 and any(c.isalnum() for c in r.text)]
+                        if max(tile.size) <= 1200 and (not valid or any(suspicious(r.text) for r in readings)):
+                            try:
+                                for extra in list(vertical_lines(tile, reviewer, valid)):
+                                    replacements[len(readings)] = (extra, "vie")
+                                    readings.append(extra)
+                            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                                warnings.warn(f"Vertical OCR: {error}", RuntimeWarning)
+                        replacements.update(review_lines(tile, readings, reviewer))
+                    for index, reading in enumerate(readings):
+                        model = reader.name
+                        original = None
+                        minimum = getattr(reader, "minimum", self.minimum)
+                        if index in replacements:
+                            original = reading.text if reading is not replacements[index][0] else None
+                            reading, language = replacements[index]
+                            model = f"tesseract/{language}"
+                            minimum = reviewer.minimum
                         text = reading.text.strip()
-                        if (not math.isfinite(reading.confidence) or reading.confidence < getattr(reader, "minimum", self.minimum)
+                        if (not math.isfinite(reading.confidence) or reading.confidence < minimum
                                 or not any(char.isalnum() for char in text)):
                             continue
                         x1, y1, x2, y2 = reading.box
                         if not (0 <= x1 < x2 <= tile.width and 0 <= y1 < y2 <= tile.height):
                             continue
-                        accepted.append((text, reading.confidence, (left + x1, top + y1, left + x2, top + y2)))
+                        accepted.append((text, reading.confidence, (left + x1, top + y1, left + x2, top + y2), model, original))
                     if accepted:
                         break
-            for text, confidence, bbox in accepted:
+            for text, confidence, bbox, model, original in accepted:
                 key = re.sub(r"\s+", " ", text.casefold())
                 boxes = seen.setdefault(key, [])
                 if any(overlaps(bbox, box) for box in boxes):
@@ -149,7 +172,8 @@ class OCR:
                 boxes.append(bbox)
                 output.append({
                     "page_number": page, "section_title": "OCR", "content": text,
-                    "provenance": {"stage": "ocr", "model": reader.name, "confidence": confidence,
+                    "provenance": {"stage": "ocr", "model": model, "confidence": confidence,
+                                   **({"first_pass_text": original} if original else {}),
                                    "bbox": bbox, "coordinate_space": coordinate_space},
                 })
         return output
