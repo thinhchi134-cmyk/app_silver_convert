@@ -224,3 +224,11 @@ def plan_from_outcome(outcome, config: AeroConfig | None = None) -> "PlanResult"
     merged = tuple(events) + tuple(result.events)
     return PlanResult(result.state, result.plan, result.coverage_reports,
                       merged, time.perf_counter() - t0)
+
+
+def detect_and_arbitrate(path, arbitration_config=None, **detection_options):
+    """Explicit standalone AERO flow. Production routing remains disabled."""
+    from core.aero.detect_stage import run_detection
+    from core.aero.arbitrate_stage import after_detection
+    detection = run_detection(path, **detection_options)
+    return detection, after_detection(detection, arbitration_config)

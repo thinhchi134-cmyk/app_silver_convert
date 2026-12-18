@@ -121,7 +121,7 @@ Mới từ Phase 00C:
 
 ## C30 ? Phase 03 approval and Phase 04 authorization (18/12/2026)
 
-User approved **Primary Detection Completed ? Secondary Detectors Pending**, with
+User approved **Primary Detection Completed — Secondary Detectors Pending**, with
 preflight fixes before the Phase 03 checkpoint. Phase 04 is authorized; Phase 05
 requires a later human review. No roadmap phases added. CRAFT/DBNet++ remain
 pending A4/A5. Authorized external touchpoints: tests, CLI tools, OCR docs.
@@ -134,3 +134,12 @@ Existing historical artifacts retain their null checkpoint identity; no retrospe
 hash claim. Derived boundary-only artifacts are in `data/benchmarks/phase03-preflight/`.
 Coordinate chain: input tile -> inverse crop/resize -> normalized -> inverse EXIF
 -> source, continuous pixel edges. Raster crop origin is authoritative.
+
+## C31 - Detection Arbitration (18/12/2026, implementation pending human review)
+
+Phase 03 checkpoint ec0ef80. Use installed Shapely STRtree and source polygons
+for Phase 04. Require pairwise duplicate agreement throughout each group. Preserve
+conflicts, originals, alternatives and incomplete coverage. No calibrated score or
+secondary inference. Provisional values, synthetic verification and replay results
+are documented in PHASE04_REPORT.md. Offline CLI measures arbitration separately
+from the legacy OCR harness, as requested. Phase 05 remains closed pending review.

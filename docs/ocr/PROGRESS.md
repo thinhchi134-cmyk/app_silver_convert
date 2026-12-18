@@ -1,15 +1,7 @@
-> 18/12/2026 authorization update: **Primary Detection Completed ? Secondary Detectors Pending.**
-> Phase 03 approved subject to preflight; Phase 04 authorized. Historical evidence below is retained.
-> Preflight fixes and verification: `PHASE03_PREFLIGHT.md`. Phase 05 remains NOT_STARTED.
-
 # AERO OCR V2 — Progress
 
-Cập nhật: 18/12/2026 (Phase 01 ĐÃ DUYỆT; Phase 02 ĐÃ DUYỆT — C27; Phase 03
-Multi-Model Detection: **code + tests + benchmark primary HOÀN THÀNH, chờ
-review người dùng** — secondary CRAFT/DBNet++ không feasible offline, cần
-A4/A5) ·
-Branch `feature/ocr-v2` (HEAD `8565bb3`, làm việc chưa commit trên `core/aero/`,
-`tools/`, `tests/`, `docs/ocr/`).
+18/12/2026. Phase 03 approved in ec0ef80. Phase 04 implemented and awaiting
+human review. See [Phase 04 evidence](PHASE04_REPORT.md). Phase 05 has not started.
 
 ## Trạng thái các công việc nền đã hoàn thành (trước khi vào roadmap 00–11)
 
@@ -31,8 +23,8 @@ task triển khai 00D/00E; phase triển khai đầu tiên của roadmap là Pha
 | 00 | PREPARATION (spec + amendments) | HOÀN THÀNH — spec đã duyệt (A1) | — |
 | 01 | Minimal Foundation + Image Intelligence | HOÀN THÀNH — **ĐÃ DUYỆT 18/12/2026** (C24) | SigLIP trì hoãn (C22); deps approval vẫn chờ (A4) |
 | 02 | Adaptive Resolution | **HOÀN THÀNH — ĐÃ DUYỆT 18/12/2026** (C26 provisional + C27 duyệt đóng; review fixes đã acceptance) | — |
-| 03 | Multi-Model Detection | **PRIMARY HOÀN THÀNH — chờ review** (C28/C29; secondary pending A4/A5) | Secondary detector không feasible offline (P2/P3) + deps approval (A4/A5) |
-| 04 | Detection Arbitration | NOT_STARTED | Phase 02–03 |
+| 03 | Multi-Model Detection | Primary Detection Completed — Secondary Detectors Pending | A4/A5 |
+| 04 | Detection Arbitration | IMPLEMENTED | Human review |
 | 05 | Text Region Reconstruction | NOT_STARTED | Phase 02–04 |
 | 06 | Adaptive Region Preprocessing | NOT_STARTED | Phase 01/02/05 |
 | 07 | Multi-Engine Recognition | NOT_STARTED | Phase 01–06; calibration cần GT (A3); VietOCR/TrOCR/PARSeq cần quyết định (P4/P5) |
@@ -178,7 +170,7 @@ task triển khai 00D/00E; phase triển khai đầu tiên của roadmap là Pha
    học ở context scale không chứng minh chữ nhỏ còn phân biệt được; không
    claim độ chính xác OCR.
 
-## Bằng chứng Phase 03 — primary (chờ review; C28/C29)
+## Phase 03 historical evidence (approved, C30)
 
 - Code mới (chưa commit): `core/aero/detection.py` (contracts: `DetectionCandidate`
   accepted/rejected + `rejection_reason`, `DetectionBudget` hard/advisory,
@@ -234,11 +226,7 @@ task triển khai 00D/00E; phase triển khai đầu tiên của roadmap là Pha
 
 ## Việc kế tiếp
 
-1. ~~Người duyệt đóng Phase 02~~ — **ĐÃ DUYỆT 18/12/2026 (C27)**. **Phase 03
-   primary đã triển khai xong (C28/C29): code + 446/446 tests + benchmark
-   sanity-20 4 modes; ĐANG CHỜ REVIEW NGƯỜI DÙNG** — không tự commit, không tự
-   chuyển Phase 04. Secondary (CRAFT/DBNet++) không feasible offline (Task 8
-   evidence) → cần approval A4/A5 trước khi làm tiếp.
+1. Review Phase 04 before authorizing Phase 05. Secondary detectors remain deferred.
 2. Song song: xin phê duyệt A2 để chạy baseline legs; A3 để bắt đầu GT
    annotation (quy trình ANNOTATION_FORMAT §5, drafts đã sẵn) — GT sẽ mở khóa
    precision/recall/F1 thật cho detection Phase 03.

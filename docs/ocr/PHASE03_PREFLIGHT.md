@@ -39,4 +39,5 @@ No recognition, new dependency, model download, legacy modification or productio
 activation. Secondary CRAFT/DBNet++ remain pending. Tests and tools are the only
 code touchpoints outside `core/aero/`. Unrelated Phase 00B harness files are excluded
 from the checkpoint, as are data, logs and model weights.
-`nRegression: **456 tests passed in 18.951s**, including real Paddle CPU/GPU integration. Log: `tmp/phase03-preflight-tests.log` (gitignored).
+
+Regression: **456 tests passed in 18.951s**, including real Paddle CPU/GPU integration. Log: `tmp/phase03-preflight-tests.log` (gitignored).
