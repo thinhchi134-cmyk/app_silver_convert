@@ -2,6 +2,7 @@
 
 Chạy: .venv-gpu/Scripts/python.exe -m unittest discover -s tests
 """
+import ast
 import json
 import re
 import sys
@@ -231,16 +232,56 @@ class CliTests(unittest.TestCase):
 
 
 class IsolationTests(unittest.TestCase):
-    """AERO phải cô lập: legacy không import AERO; AERO không import legacy."""
+    """AERO phải cô lập: legacy không import AERO; AERO không import legacy.
+
+    Phase 03 (C28): adapter detection được phép import paddle/paddleocr — NHƯNG
+    (a) chỉ trong module allowlist, (b) LAZY (không ở top-level module) để
+    import core.aero không kéo paddle vào process (unit test thuần chạy nhanh,
+    không init GPU). Quét bằng AST — không false-positive vì prose trong
+    docstring (bài học: regex cũ bắt cả chữ "import paddle" trong ghi chú).
+    """
+
+    # module được phép import paddle/paddleocr (adapter wrapper, spec Phase 03 §7)
+    PADDLE_ALLOWLIST = {"det_paddle_ppocr.py"}
+    # root module legacy/cấm hoàn toàn trong core/aero
+    FORBIDDEN_ROOTS = {"app", "pipeline", "ocr_router", "vietocr", "paddle", "paddleocr"}
+    FORBIDDEN_CORE_SUB = {"ocr", "processing", "pipeline", "agents"}
 
     def test_aero_package_does_not_import_legacy(self):
-        forbidden = re.compile(
-            r"(?:from|import)\s+(core\.(ocr|processing|pipeline|agents)|app[.\s]|"
-            r"pipeline\b|ocr_router|vietocr|paddle)")
-        for py in (REPO_ROOT / "core" / "aero").glob("*.py"):
-            text = py.read_text(encoding="utf-8")
-            match = forbidden.search(text)
-            self.assertIsNone(match, f"{py.name} import legacy: {match.group(0) if match else ''}")
+        for py in sorted((REPO_ROOT / "core" / "aero").glob("*.py")):
+            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+            # 1) không paddle import nào được nằm ở top-level (phải lazy)
+            top_level_imports = [n for stmt in tree.body
+                                 for n in ([stmt] if isinstance(stmt, (ast.Import, ast.ImportFrom)) else [])]
+            for node in top_level_imports:
+                for name in self._imported_names(node):
+                    root = name.split(".")[0]
+                    if root in ("paddle", "paddleocr"):
+                        self.fail(f"{py.name}: import '{name}' ở top-level — phải lazy "
+                                  "(trong function) để core.aero không kéo paddle vào process")
+            # 2) mọi import trong module (kể cả nested): cấm legacy root
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                    continue
+                for name in self._imported_names(node):
+                    parts = name.split(".")
+                    root = parts[0]
+                    if root in self.FORBIDDEN_ROOTS:
+                        if root in ("paddle", "paddleocr"):
+                            self.assertIn(py.name, self.PADDLE_ALLOWLIST,
+                                          f"{py.name} import '{name}' ngoài allowlist adapter")
+                        elif root == "core":
+                            self.assertFalse(
+                                len(parts) > 1 and parts[1] in self.FORBIDDEN_CORE_SUB,
+                                f"{py.name} import legacy: {name}")
+                        else:
+                            self.fail(f"{py.name} import legacy: {name}")
+
+    @staticmethod
+    def _imported_names(node):
+        if isinstance(node, ast.Import):
+            return [a.name for a in node.names]
+        return [node.module or ""]
 
     def test_legacy_code_does_not_import_aero(self):
         pattern = re.compile(r"core\.aero|from core import aero|import aero_profile")

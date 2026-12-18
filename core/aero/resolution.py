@@ -627,10 +627,11 @@ def plan_resolution(inp: PlannerInput, config, budgets: ResolutionBudget | None 
                 rx1 = max(rx0, min(int(raster[2]), tw))
                 ry1 = max(ry0, min(int(raster[3]), th))
                 raster = (rx0, ry0, rx1, ry1)
+                proc_local = (proc[0] - rx0, proc[1] - ry0, proc[2] - rx0, proc[3] - ry0)
                 proc_size = (rx1 - rx0, ry1 - ry0)
                 chain = TransformChain((
                     ("resize_to_scale", _matrix_of(chain_base)),
-                    ("tile_origin", _translate_of(-ox, -oy)),
+                    ("tile_origin", _translate_of(-float(rx0), -float(ry0))),
                     ("padding", _translate_of(float(padding), float(padding))),
                 ))
                 out_w = proc_size[0] + 2 * padding

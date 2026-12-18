@@ -18,8 +18,9 @@ QUY ƯỚC TỌA ĐỘ (bắt buộc đọc trước khi dùng):
 Chuỗi chuẩn của một detail tile (không gian normalized):
     resize(normalized→resized) ∘ translate(−tile_origin) ∘ translate(+padding)
 Inverse ngược toàn chuỗi trả toạ độ normalized; để về toạ độ source (tệp gốc)
-dùng CoordinateMapper Phase 01 (exact-nguyên theo EXIF orientation) — một quy
-ước làm tròn duy nhất, không hệ tọa độ thứ hai.
+dùng TransformChain.exif_normalize(...).point_inverse (EXIF inverse liên tục).
+CoordinateMapper Phase 01 dành cho pixel nguyên; hai cách khớp tại tâm pixel.
+Polygon detection không làm tròn khi ánh xạ.
 
 Transform biểu diễn là affine trục:  x' = a·x + b·y + e ;  y' = c·x + d·y + f
 (ma trận 2x2 + translation, float64). EXIF orientation = phần tử ma trận

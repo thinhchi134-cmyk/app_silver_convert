@@ -162,6 +162,7 @@ class TileProvider:
         ck = tile_content_key(scale.target_size, scale.resample,
                               tuple(int(v) for v in spec.raster_box),
                               pad_px, tuple(spec.output_size))
+        ck += '|fill=' + repr((spec.padding or {}).get('fill'))
         if self._dedup and ck in self._dedup:
             hit = self._dedup.pop(ck)
             self._dedup[ck] = hit                  # MRU: dict giữ thứ tự insertion
@@ -194,6 +195,7 @@ class TileProvider:
                 f"tile '{spec.tile_id}': materialized {crop.size} != output_size "
                 f"{tuple(spec.output_size)} — plan sai, báo tường minh")
         arr = np.array(crop, dtype=np.uint8, copy=True)
+        arr.setflags(write=False)
         seconds = time.perf_counter() - t0
         self._elapsed += seconds
         if self._time_budget is not None and self._elapsed > self._time_budget:

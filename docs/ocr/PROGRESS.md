@@ -1,8 +1,14 @@
+> 18/12/2026 authorization update: **Primary Detection Completed ? Secondary Detectors Pending.**
+> Phase 03 approved subject to preflight; Phase 04 authorized. Historical evidence below is retained.
+> Preflight fixes and verification: `PHASE03_PREFLIGHT.md`. Phase 05 remains NOT_STARTED.
+
 # AERO OCR V2 — Progress
 
 Cập nhật: 18/12/2026 (Phase 01 ĐÃ DUYỆT; Phase 02 ĐÃ DUYỆT — C27; Phase 03
-Multi-Model Detection được authorization, đang triển khai) ·
-Branch `feature/ocr-v2` (HEAD `1aab7e4`, làm việc chưa commit trên `core/aero/`,
+Multi-Model Detection: **code + tests + benchmark primary HOÀN THÀNH, chờ
+review người dùng** — secondary CRAFT/DBNet++ không feasible offline, cần
+A4/A5) ·
+Branch `feature/ocr-v2` (HEAD `8565bb3`, làm việc chưa commit trên `core/aero/`,
 `tools/`, `tests/`, `docs/ocr/`).
 
 ## Trạng thái các công việc nền đã hoàn thành (trước khi vào roadmap 00–11)
@@ -25,7 +31,7 @@ task triển khai 00D/00E; phase triển khai đầu tiên của roadmap là Pha
 | 00 | PREPARATION (spec + amendments) | HOÀN THÀNH — spec đã duyệt (A1) | — |
 | 01 | Minimal Foundation + Image Intelligence | HOÀN THÀNH — **ĐÃ DUYỆT 18/12/2026** (C24) | SigLIP trì hoãn (C22); deps approval vẫn chờ (A4) |
 | 02 | Adaptive Resolution | **HOÀN THÀNH — ĐÃ DUYỆT 18/12/2026** (C26 provisional + C27 duyệt đóng; review fixes đã acceptance) | — |
-| 03 | Multi-Model Detection | **IN_PROGRESS** (authorization C27; primary PP-OCRv5 detection-only) | Secondary detector cần kiểm tra checkpoint/API (P2/P3) + deps approval (A4/A5) |
+| 03 | Multi-Model Detection | **PRIMARY HOÀN THÀNH — chờ review** (C28/C29; secondary pending A4/A5) | Secondary detector không feasible offline (P2/P3) + deps approval (A4/A5) |
 | 04 | Detection Arbitration | NOT_STARTED | Phase 02–03 |
 | 05 | Text Region Reconstruction | NOT_STARTED | Phase 02–04 |
 | 06 | Adaptive Region Preprocessing | NOT_STARTED | Phase 01/02/05 |
@@ -169,8 +175,47 @@ task triển khai 00D/00E; phase triển khai đầu tiên của roadmap là Pha
   để tránh (round-robin chỉ còn là chế độ đối chứng); dedup memo giữ THAM
   CHIẾU mảng đã trả cho caller (caller phải coi là read-only); pyvips
   là ứng viên future; multiscale là thực nghiệm chưa validate; coverage hình
-  học ở context scale không chứng minh chữ nhỏ còn phân biệt được; không
-  claim độ chính xác OCR.
+   học ở context scale không chứng minh chữ nhỏ còn phân biệt được; không
+   claim độ chính xác OCR.
+
+## Bằng chứng Phase 03 — primary (chờ review; C28/C29)
+
+- Code mới (chưa commit): `core/aero/detection.py` (contracts: `DetectionCandidate`
+  accepted/rejected + `rejection_reason`, `DetectionBudget` hard/advisory,
+  `DetectionExecutionReport`, `DetectionResult`, `detection_cache_key` 6 chiều),
+  `core/aero/detectors.py` (ABC + registry + structured errors),
+  `core/aero/det_paddle_ppocr.py` (`PaddlePPDetAdapter`, lazy import,
+  pre-check checkpoint cache, không tự download), `core/aero/detect_stage.py`
+  (`run_detection`: plan→adapter→cache→budget→candidates, không exception
+  thoát stage), `core/aero/inference_cache.py` (LRU bounded),
+  `core/aero/residual.py` (residual foundation: boundary/unprocessed/ctx-diff/
+  score-proxy; escalation_requests luôn rỗng — defer Phase 04),
+  `tools/aero_detect.py` (CLI `detect` + `detect-manifest` 4 modes).
+- Tests: **446/446 OK** (~19s) — 5 file mới `tests/test_aero_detection.py`,
+  `test_aero_detectors.py`, `test_aero_detect_stage.py`, `test_aero_residual.py`,
+  `test_aero_paddle_integration.py` (skipUnless paddle + checkpoint; chạy thật
+  CPU/GPU); `test_aero_controller.py::IsolationTests` đổi sang AST policy (C29).
+- Benchmark sanity-20 (manifest cũ, 20 mục × 4 modes, fresh cache mỗi mode,
+  artifacts `data/benchmarks/phase03-sanity20/report.json` + `mode_*/` — gitignore,
+  không đụng artifacts phase cũ; total 183.2s GPU):
+  - 15 raster success / 5 EMF not_applicable (riêng biệt, đúng spec).
+  - Accepted candidates ctx_only=100, native=172, ctx_native=272,
+    multiscale=272; 0 rejected toàn corpus.
+  - Legacy rows (đọc read-only từ `data/benchmarks/sanity-20/run/per_image.jsonl`,
+    chỉ là quantity proxy, KHÔNG phải accuracy): brotex.jpg legacy 0 rows vs
+    detection native 10 (legacy mù với drawing 3D mật độ cao); wp_20140809_027
+    legacy 14 vs native 86 vs ctx_native 130; 3 ảnh empty-output khớp legacy 0.
+  - **multiscale (exp 0.5) +0 candidates trên sanity-20** — ghi nhận trung thực,
+    không kết luận suy rộng; default vẫn tắt.
+  - Cache dedup ctx_native: 7 hits (ctx==native ảnh nhỏ, đúng thiết kế C26).
+  - GPU alloc max 179.8MB (dưới xa budget 8GB); native latency median 2.08s /
+    max 25.7s (brotex); RSS/event counts ghi trong report.json.
+  - precision/recall/F1 = null (chưa có GT — A3); disclaimer trong report.json.
+- Hạn chế đã ghi nhận: `raw_access:"engine-filtered"` (O10, C28); CUDNN mismatch
+  (paddle build 9.9 vs machine 9.5 — chỉ warning, inference OK); PIL bị ignore;
+  score từ engine chỉ là engine confidence chưa calibration (C7);
+  boundary-flag là hình học 1px không phải chất lượng detection;
+  multiscale chưa validate; secondary detectors chưa chạy (P2/P3 → A4/A5).
 
 ## Blocker tổng (thứ tự phụ thuộc)
 
@@ -189,14 +234,16 @@ task triển khai 00D/00E; phase triển khai đầu tiên của roadmap là Pha
 
 ## Việc kế tiếp
 
-1. ~~Người duyệt đóng Phase 02~~ — **ĐÃ DUYỆT 18/12/2026 (C27)**; checkpoint
-   commit đã tạo. Đang triển khai **Phase 03 (Multi-Model Detection)** theo
-   authorization C27; secondary detector (P2/P3) vẫn cần deps/checkpoint
-   approval (A4/A5).
+1. ~~Người duyệt đóng Phase 02~~ — **ĐÃ DUYỆT 18/12/2026 (C27)**. **Phase 03
+   primary đã triển khai xong (C28/C29): code + 446/446 tests + benchmark
+   sanity-20 4 modes; ĐANG CHỜ REVIEW NGƯỜI DÙNG** — không tự commit, không tự
+   chuyển Phase 04. Secondary (CRAFT/DBNet++) không feasible offline (Task 8
+   evidence) → cần approval A4/A5 trước khi làm tiếp.
 2. Song song: xin phê duyệt A2 để chạy baseline legs; A3 để bắt đầu GT
-   annotation (quy trình ANNOTATION_FORMAT §5, drafts đã sẵn).
-3. Probe kỹ thuật (read-only, không cài gì): O1/O10 — public API paddleocr 3.7
-   cho detection/recognition access; kết quả ghi vào DECISION_LOG.
+   annotation (quy trình ANNOTATION_FORMAT §5, drafts đã sẵn) — GT sẽ mở khóa
+   precision/recall/F1 thật cho detection Phase 03.
+3. ~~Probe kỹ thuật O1/O10~~ — **O10 đã trả lời bằng probe (C28)**: không có
+   raw map; O1 (public rec API) vẫn mở cho Phase 07, probe tương tự khi cần.
 4. SigLIP (O12/C22): chỉ khi có approval deps (A4) — không tự cài.
 5. Calibration tile geometry (P16 mở rộng): cần GT + corpus lớn hơn để so
    2400/240 với phương án khác bằng số đo OCR thật — Phase 02 chỉ lập kế
