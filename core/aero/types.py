@@ -21,12 +21,20 @@ from typing import Any
 
 
 class ProcessingState(str, enum.Enum):
-    """Trạng thái kết quả xử lý một input (Task 1/Task 8)."""
+    """Trạng thái kết quả xử lý một input (Task 1/Task 8).
+
+    Phase 10 (ARCHITECTURE §4) bổ sung 3 thành viên cho state machine controller:
+    ABORTED (cancel/timeout tại boundary), DEGRADED (degrade mềm best-so-far),
+    LEGACY_HANDOFF (chuyển legacy toàn item — seam Phase 11; controller Phase
+    10 KHÔNG gọi legacy, thành viên dành cho state machine đầy đủ)."""
 
     SUCCESS = "success"          # mọi stage bắt buộc hoàn tất
     PARTIAL = "partial"          # có stage tùy chọn lỗi; measurement còn lại giữ nguyên
     FAILED = "failed"            # không profile được (input không đọc/unsupported/bomb)
     NOT_APPLICABLE = "not_applicable"  # ngoài phạm vi raster profiling (vd: EMF native)
+    ABORTED = "aborted"          # cancel/timeout tại stage boundary — dừng sạch
+    DEGRADED = "degraded"        # timeout/lỗi mềm — best-so-far rows + flags
+    LEGACY_HANDOFF = "legacy_handoff"  # fallback legacy toàn item (Phase 11 seam)
 
 
 class EventLevel(str, enum.Enum):
@@ -109,6 +117,10 @@ class AeroConfig:
     max_pixels_per_tile: int | None = None  # None = không giới hạn
     max_total_planned_pixels: int | None = None
     materialization_batch_size: int = 4
+    # --- Phase 10: Global Controller & Layout ---------------------------------
+    level_cap: str = "deep"      # fast | adaptive | deep (B.1) — trần escalation;
+                                 # Phase 10 ghi nhận cap, CHƯA escalation theo
+                                 # bằng chứng (calibration P12 chưa có)
 
     def to_dict(self) -> dict:
         return jsonable(self)

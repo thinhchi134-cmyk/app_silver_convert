@@ -58,6 +58,10 @@ class InputPage(Page):
         self.llm_model.setPlaceholderText("Mặc định qwen3.5:4b · hoặc nhập tên model local")
         self.llm_model.setEnabled(False)
         self.llm_fix.toggled.connect(self.llm_model.setEnabled)
+        self.aero = QCheckBox("OCR engine AERO (thử nghiệm) — đọc ảnh bằng pipeline V2")
+        self.aero.setToolTip("Opt-in seam compat AERO (SILVER_AERO_ENABLED=1) cho OCR ảnh; "
+                             "ảnh lỗi từng cái sẽ tự fallback về legacy. "
+                             "Tắt (mặc định) = legacy Tesseract/VietOCR.")
         self.font_fix = QCheckBox("Agent font: khôi phục chữ hỏng bảng mã cũ (VNI/TCVN3/SHX)")
         self.font_fix.setToolTip("Dò chữ hỏng font từ metadata DWG/PDF và mẫu tự động, rồi khôi phục về Unicode NFC. "
                                  "Chunk không chắc chắn được giữ nguyên và gắn cờ xem lại.")
@@ -126,6 +130,8 @@ class InputPage(Page):
         form.addRow("Ngân sách AI", self.vlm_mode)
         form.addRow("LLM sửa dấu OCR", self.llm_fix)
         form.addRow("Model LLM sửa dấu", self.llm_model)
+        if os.environ.get("SILVER_BUNDLED_RUNTIME") != "1":
+            form.addRow("OCR engine AERO", self.aero)
         form.addRow("Agent sửa font", self.font_fix)
         form.addRow("Model LLM sửa font", self.font_model)
         form.addRow("Agent mô tả file", self.file_describe)

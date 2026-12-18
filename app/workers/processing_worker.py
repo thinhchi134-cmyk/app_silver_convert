@@ -47,6 +47,7 @@ class ProcessingWorker(QObject):
               cad_images_dir=None, export_ifc_elements=False, cad_unicode_debug=False,
               verify_source=False, proposed_labels=False, agents=None, agent_model="", agent_limit=500,
               llm_diacritic=False, llm_model="", llm_limit=0,
+              aero=False,
               font_agents=False, font_model="",
               file_describe=False, describe_model="", similar_files=False,
               semantic_review=False, semantic_model=""):
@@ -88,6 +89,8 @@ class ProcessingWorker(QObject):
                 args.extend(["--llm-model", llm_model])
             if llm_limit:
                 args.extend(["--llm-limit", str(llm_limit)])
+        if aero:
+            args.append("--aero")
         if font_agents:
             args.append("--font-agents")
             if font_model:

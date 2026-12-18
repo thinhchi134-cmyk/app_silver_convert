@@ -237,6 +237,7 @@ class MainWindow(QMainWindow):
             vlm_limit=self.input_page.vlm_mode.currentData(),
             llm_diacritic=self.input_page.llm_fix.isChecked(),
             llm_model=self.input_page.llm_model.text().strip(),
+            aero=self.input_page.aero.isChecked(),
             font_agents=self.input_page.font_fix.isChecked(),
             font_model=self.input_page.font_model.text().strip(),
             file_describe=self.input_page.file_describe.isChecked(),

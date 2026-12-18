@@ -169,6 +169,8 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         settings.update(vlm_model=options.vlm_model, vlm_limit=options.vlm_limit)
     if options.llm_diacritic:
         settings.update(llm_model=options.llm_model, llm_limit=options.llm_limit)
+    if options.aero:
+        settings.update(aero=True)
     if options.font_agents:
         settings.update(font_agents=True, font_model=options.font_model)
     if options.file_describe:
@@ -500,6 +502,9 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
             os.environ["SILVER_OCR_LLM_MODEL"] = options.llm_model
             os.environ["SILVER_OCR_LLM_LIMIT"] = str(options.llm_limit)
             os.environ["SILVER_OCR_LLM_AUDIT"] = str(directory / "llm_audit.jsonl")
+        # Phase 11 — opt-in AERO cho subprocess OCR (bundled: không bao giờ V2, B9).
+        if options.aero and not bundled:
+            os.environ["SILVER_AERO_ENABLED"] = "1"
     log_event(log, f"Lô {number}/{total}: {batch['batch_id']} ({batch['record_count']} bản ghi)")
     run_command([sys.executable, "-m", "silver_transfer", *args], log, cwd=ENGINE)
     filled = directory / "silver_filled.jsonl"
@@ -657,6 +662,7 @@ def restore_options(options):
     if options.llm_diacritic:
         options.llm_model = settings["llm_model"]
         options.llm_limit = settings["llm_limit"]
+    options.aero = settings.get("aero", False)
     options.font_agents = settings.get("font_agents", False)
     if options.font_agents:
         options.font_model = settings["font_model"]
@@ -705,6 +711,10 @@ def main(argv=None):
     parser.add_argument("--llm-model", default="qwen3.5:4b")
     parser.add_argument("--llm-limit", type=int, default=0,
                         help="Hạn mức lượt gọi Ollama mỗi lô (0 = không giới hạn).")
+    parser.add_argument("--aero", action="store_true",
+                        help="Bật OCR engine AERO (V2) cho ảnh qua seam compat "
+                             "(SILVER_AERO_ENABLED=1 trong subprocess); mặc định TẮT — "
+                             "legacy vẫn là đường chuẩn. Bundled runtime không bao giờ V2.")
     parser.add_argument("--font-agents", action="store_true",
                         help="Hai agent font: dò chữ hỏng bảng mã cũ (VNI/TCVN3/SHX) "
                              "và khôi phục về Unicode NFC sau mỗi lô.")

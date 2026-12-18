@@ -1,0 +1,233 @@
+"""Phase 11 — compat seam: AERO (V2) behind the legacy OCR contract.
+
+Module này là CHỖ DUY NHẤT của AERO nhìn thấy object legacy `ocr` — và nhìn
+qua INJECTION (legacy object được truyền vào từ điểm wiring `open_ocr`),
+KHÔNG import `core.ocr`/`core.processing` (cấm bởi isolation, IsolationTests).
+Hợp đồng giữ nguyên (AUDIT §7, MASTER_SPEC Phase 11 §6 B1–B9):
+
+- B1 `open_ocr(mode, minimum, device, ...)` — chữ ký không đổi; wiring đặt tại
+  `core/ocr/ocr_router.open_ocr` (một điểm chạm duy nhất).
+- B2 rows: `{page_number, section_title:"OCR", content, provenance{stage:"ocr",
+  model, confidence, bbox, coordinate_space, ...}}` + `provenance.aero` (V2).
+- B4 lỗi tổng: adapter KHÔNG raise — V2 lỗi ⇒ fallback legacy per-image
+  (MASTER_SPEC §10); legacy cũng lỗi ⇒ raise để `image_reader.read` map về
+  shape `([], None, '... OCR failed: <Type>.', 'METADATA_ONLY', False)`.
+- B5 chuỗi "No OCR text passed the confidence filter." do `image_reader.read`
+  phát hành khi rows rỗng — adapter chỉ trả [] đúng cách.
+- B6 `content_no_marks` khi no_marks (hàm bỏ dấu được INJECT từ wiring, không
+  import legacy).
+- B9 bundled runtime (`SILVER_BUNDLED_RUNTIME=1`) ⇒ KHÔNG BAO GIỜ V2.
+
+Flag matrix (MASTER_SPEC §8, precedence: bundled > kill-switch > stage > default):
+`SILVER_AERO_ENABLED` (tổng, mặc định false), `SILVER_AERO_LANGUAGE_ROUTING`,
+`SILVER_AERO_NO_DESKEW`. Kill-switch = đặt enabled=false, không cần rollback code.
+
+Privacy: `run_ocr` mặc định `persist_content=False` (Amendment 7) — adapter
+không bao giờ bật; chỉ ghi event in-process (không persist nội dung).
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+from dataclasses import dataclass
+
+from core.aero.controller import run_ocr
+from core.aero.recognition import RecognitionOptions
+
+AERO_ENABLED_ENV = "SILVER_AERO_ENABLED"
+BUNDLED_ENV = "SILVER_BUNDLED_RUNTIME"
+ROUTING_ENV = "SILVER_AERO_LANGUAGE_ROUTING"
+NO_DESKEW_ENV = "SILVER_AERO_NO_DESKEW"
+
+
+@dataclass(frozen=True)
+class AeroFlagResolution:
+    """Kết quả phân giải flag matrix — tường minh, deterministic."""
+
+    enabled: bool
+    bundled: bool
+    routing: bool
+    deskew_first: bool
+    reason: str
+
+    def to_dict(self) -> dict:
+        return {"enabled": self.enabled, "bundled": self.bundled,
+                "routing": self.routing, "deskew_first": self.deskew_first,
+                "reason": self.reason}
+
+
+def resolve_flags(env=None) -> AeroFlagResolution:
+    """precedence: bundled > kill-switch > stage flags > defaults (B9/§8/§9)."""
+    env = os.environ if env is None else env
+    bundled = env.get(BUNDLED_ENV) == "1"
+    enabled = env.get(AERO_ENABLED_ENV) == "1"
+    routing = env.get(ROUTING_ENV) == "1"
+    deskew_first = env.get(NO_DESKEW_ENV) != "1"
+    if bundled:
+        enabled, reason = False, "bundled_runtime_tesseract_only(B9)"
+    elif not enabled:
+        reason = "kill_switch"
+    else:
+        reason = "enabled"
+    return AeroFlagResolution(enabled=enabled, bundled=bundled, routing=routing,
+                              deskew_first=deskew_first, reason=reason)
+
+
+def resolve_recognition_options(flags: AeroFlagResolution) -> RecognitionOptions:
+    """Cấu hình V2 mặc định cho app: adaptive ladder, paddle primary,
+    tesseract fallback; routing/deskew-first theo stage flags."""
+    return RecognitionOptions(
+        policy="adaptive",
+        primary_engine="paddle_rec",
+        fallback_engines=("tesseract_rec",),
+        language_routing=flags.routing,
+        deskew_first_angle_deg=2.0 if flags.deskew_first else None,
+    )
+
+
+def _default_runner(path: str, *, recognition_options: RecognitionOptions):
+    """run_ocr với default config — persist_content=False (Amendment 7)."""
+    return run_ocr(path, recognition_options=recognition_options)
+
+
+class RowMapper:
+    """ControllerResult.rows → row schema legacy (B2/B5/B6) + provenance.aero."""
+
+    @staticmethod
+    def map(result, *, minimum: float, no_marks: bool,
+            accents_fn=None, page_number=None) -> tuple[list, int]:
+        rows_out: list = []
+        dropped = 0
+        for r in (getattr(result, "rows", ()) or ()):
+            text = str(r.get("text") or "")
+            conf = r.get("confidence_raw")
+            # parity filter legacy (ocr_router.py:298-300): confidence tối thiểu
+            # + phải có ký tự alnum — row không đạt KHÔNG phát hành (B5 xử empty).
+            if (conf is not None and conf < minimum) or not any(c.isalnum() for c in text):
+                dropped += 1
+                continue
+            bbox = r.get("bbox")
+            prov = {
+                "stage": "ocr",
+                "model": r.get("engine") or "aero",
+                "confidence": conf,
+                "bbox": tuple(float(v) for v in bbox) if bbox else None,
+                "coordinate_space": "image_pixels",
+                "aero": {
+                    "state": r.get("state"),
+                    "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    "evidence_ref": (r.get("provenance") or {}).get("rec_id"),
+                },
+            }
+            row = {"page_number": page_number, "section_title": "OCR",
+                   "content": text, "provenance": prov}
+            if no_marks and accents_fn is not None:
+                row["content_no_marks"] = accents_fn(text)
+            rows_out.append(row)
+        return rows_out, dropped
+
+
+def audit_aero_rows(rows) -> list:
+    """Mutation guard (MASTER_SPEC Phase 11 §5, X2): row V2 verified bị downstream
+    sửa mà không ghi provenance.downstream_edit ⇒ content_hash mismatch.
+    BÁO CÁO, không chặn im lặng (không redesign module chuyển đổi)."""
+    edited = []
+    for row in rows or ():
+        aero = (row.get("provenance") or {}).get("aero")
+        if not isinstance(aero, dict):
+            continue
+        expected = aero.get("content_hash")
+        if not expected:
+            continue
+        actual = hashlib.sha256(str(row.get("content") or "").encode("utf-8")).hexdigest()
+        if actual != expected:
+            edited.append({"content": row.get("content"),
+                           "expected_hash": expected, "actual_hash": actual,
+                           "downstream_edit_logged":
+                               bool((row.get("provenance") or {}).get("downstream_edit"))})
+    return edited
+
+
+class LegacyCompatAdapter:
+    """Duck-type object OCR legacy: image/pdf_page/pdf_image_retry + no_marks.
+
+    - V2 lỗi (bất kỳ exception nào từ runner) ⇒ fallback legacy per-image +
+      event in-process (không raise, không mất dấu im lặng ở tầng V2).
+    - PDF seams (pdf_page/pdf_image_retry) delegate legacy trong lần tích hợp
+      này (V2-for-PDF cần array seam ở detect/preprocess — limitation ghi rõ).
+    - EMF native (.emf) delegate legacy (V2 không xử lý vector native).
+    """
+
+    def __init__(self, legacy, *, minimum: float, no_marks: bool = False,
+                 runner=None, accents_fn=None, flags: AeroFlagResolution | None = None,
+                 env=None):
+        self._legacy = legacy
+        self._minimum = float(minimum)
+        self._no_marks_default = bool(no_marks)
+        self._runner = runner or _default_runner
+        self._accents_fn = accents_fn
+        self.flags = flags or resolve_flags(env)
+        self.recognition_options = resolve_recognition_options(self.flags)
+        self.events: list = []
+        self._runs = 0
+        self._fallbacks = 0
+
+    # no_marks là attribute mutable của object legacy — property delegate để
+    # fallback legacy và RowMapper luôn thấy cùng một giá trị (open_ocr set
+    # ocr.no_marks trước khi build; default chỉ dùng khi legacy chưa có attr).
+    @property
+    def no_marks(self):
+        return getattr(self._legacy, "no_marks", self._no_marks_default)
+
+    @no_marks.setter
+    def no_marks(self, value):
+        self._legacy.no_marks = value
+
+    def __getattr__(self, name):
+        # regions/ensemble_readers/hybrid/... — delegate read-only sang legacy.
+        return getattr(self._legacy, name)
+
+    def image(self, source):
+        if not self.flags.enabled or str(source).lower().endswith(".emf"):
+            return self._legacy.image(source)
+        self._runs += 1
+        try:
+            result = self._runner(str(source),
+                                  recognition_options=self.recognition_options)
+        except Exception as error:  # noqa: BLE001 — per-image fallback (§10)
+            self._fallbacks += 1
+            self.events.append({
+                "kind": "aero_fallback",
+                "image": os.path.basename(str(source)),
+                "error": f"{type(error).__name__}: {error}",
+            })
+            return self._legacy.image(source)
+        rows, dropped = RowMapper.map(result, minimum=self._minimum,
+                                      no_marks=self.no_marks,
+                                      accents_fn=self._accents_fn)
+        self.events.append({"kind": "aero_run",
+                            "image": os.path.basename(str(source)),
+                            "state": str(getattr(result, "state", "")),
+                            "rows": len(rows), "dropped_by_minimum": dropped})
+        return rows
+
+    def pdf_page(self, page):
+        return self._legacy.pdf_page(page)
+
+    def pdf_image_retry(self, page):
+        return self._legacy.pdf_image_retry(page)
+
+    def stats(self) -> dict:
+        return {"runs": self._runs, "fallbacks": self._fallbacks,
+                "flags": self.flags.to_dict()}
+
+
+def build_compat_ocr(legacy, *, minimum: float, no_marks: bool = False,
+                     accents_fn=None, env=None, runner=None):
+    """Điểm vào duy nhất cho wiring: trả legacy nguyên bản khi tắt (rollback
+    = kill-switch, không cần thay code); trả adapter khi bật."""
+    flags = resolve_flags(env)
+    if not flags.enabled:
+        return legacy
+    return LegacyCompatAdapter(legacy, minimum=minimum, no_marks=no_marks,
+                               runner=runner, accents_fn=accents_fn, flags=flags)

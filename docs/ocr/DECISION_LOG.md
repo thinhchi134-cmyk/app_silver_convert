@@ -143,3 +143,449 @@ conflicts, originals, alternatives and incomplete coverage. No calibrated score 
 secondary inference. Provisional values, synthetic verification and replay results
 are documented in PHASE04_REPORT.md. Offline CLI measures arbitration separately
 from the legacy OCR harness, as requested. Phase 05 remains closed pending review.
+
+## C32 — Phase 04 approved and Phase 05 implemented, 18/12/2026
+
+User approved Phase 04. Checkpoint 1f2c181 followed 476 passing tests.
+Phase 05 uses representative pairs, preserves alternative observations and
+separated child hypotheses, and allows bounded crop extension from verified
+source strips. Synthetic defaults remain uncalibrated. See PHASE05_REPORT.md
+for thresholds, limitations and geometry versus pixel replay. 491 tests passed.
+No secondary detector activation. Phase 06 awaits human review.
+
+## C33 — Phase 07 Multi-Engine Recognition implemented, 18/12/2026 (awaiting human review)
+
+Probe O1 resolved: `paddleocr.TextRecognition` is the public rec-only API
+(cached `latin_PP-OCRv5_mobile_rec` / `PP-OCRv5_server_rec`, ndarray list
+input, PIL silently ignored). Phase 07 adds `core/aero/recognition.py`,
+`rec_adapters.py`, `rec_paddle.py`, `rec_tesseract.py`, `rec_stage.py`,
+`textutil.py`, controller `detect_and_recognize`, CLI `tools/aero_recognize.py`
+(recognize / recognize-replay / recognize-manifest) and the VietOCR plug-in
+`tools/aero_rec_vietocr.py` (default OFF, pending P4/P5 + A4).
+
+Key decisions: (1) PADDLE_ALLOWLIST extended with `rec_paddle.py` under the
+Phase 03 lazy-wrapper policy; `vietocr` import stays outside `core/aero` per
+isolation C29, so the VietOCR adapter is injected via the `adapters` dict.
+(2) Agreement uses new `skeleton_distance` (unit-cost on folded text), not
+legacy `folded_distance` (0.25/diacritic char makes same-skeleton texts never
+0); legacy-compatible `folded_distance` kept and verified against
+`correction_rules.distance` on 400 random samples. (3) Empty-text engine
+rungs create no candidate — only event + region reason; adaptive ladder
+continues. (4) Tesseract default `minimum=0.0` (no silent filtering, unlike
+legacy 0.65), psm 7, thin port without `core.ocr` import. (5) Hard budget cut
+mid-region before any evidence marks the region `budget_skipped`, not
+`unreadable`; cache hits do not consume `max_inference_calls`. (6) latin
+mobile rec may return uppercase text ("KET CAU"); raw engine output is
+preserved verbatim. All `confidence_calibrated` remain null pending GT
+calibration (A3); CER/WER null until verified GT. 80 tests passed (66 unit +
+11 real-engine + 3 isolation). Post-review CLI fixes during operator
+verification: recognize-manifest missing `--policy` attribute (getattr
+guard), engine summary `dict(str)` crash, and early-return paths returning
+`report=None` crashing `to_dict()` — stage now always emits a
+zero-initialized RecExecutionReport (regression test added). Benchmark
+sanity-20 not run by agent — operator verifies. Phase 08 awaits human
+review.
+
+## C34 — Phase 08 Text Quality & Semantic Verification implemented, 18/12/2026 (awaiting human review)
+
+Phase 08 adds a MINIMAL verification subsystem that consumes Phase 07
+`RecognitionResult` without mutating it (raw text/alternatives preserved
+verbatim). New: `core/aero/verify_gates.py`, `core/aero/verification.py`,
+`core/aero/verify_stage.py`, controller `detect_and_verify`, CLI
+`tools/aero_verify.py` (verify / verify-replay). Operator scope for this
+phase: no LLM, no new deps, no confidence fabrication, no legacy edits, no
+production activation, do NOT implement Phase 09.
+
+Key decisions: (1) Status tiers — `verified` ONLY from an independent
+cross-engine re-read of the candidate's own variant buffer (evidence kind
+`reread_crop`) that either matches verbatim or applies a change passing
+`check_diacritic`/`check_fill` with all protected values preserved;
+engine agreement (Phase 07) OR dictionary match alone can NEVER promote to
+`verified`. `inferred` = gated proposal (dictionary/vote/NFC) or
+cross-engine corroboration without image evidence. `unresolved` =
+unresolved conflict, rejected proposal, protected token touched,
+garbage/suspicious flags, or no evidence at all. (2) Isolation C29 — every
+gate is a PURE PORT in `verify_gates.py`; no import of `core.ocr`/
+`core.processing`/`core.ai`; parity is enforced by tests that DO import
+legacy (tests are exempt) and compare on ~45×~45 Vietnamese/technical
+strings for every gate, plus verbatim regex-pattern equality and set
+equality for TERMS/`_PLAIN_ONLY`/drawing TERMS. (3) The legacy gates carry
+a known ordering quirk preserved on purpose: `check_diacritic` tests
+skeleton BEFORE digits, so a digit change yields "Đổi skeleton…", and
+"Đổi số" is only reachable via `check_fill`; documented, not "fixed".
+(4) Dictionary is read as a DATA file (`correction_dictionary.json`, 80
+terms + 28 verified_exceptions) by path — not imported; `known_good` =
+drawing-TERMS tokens + exception values, mirroring legacy `_KNOWN_GOOD`
+(veto on "fixing" already-correct drawing text). Dictionary proposals are
+same-skeleton diacritic fixes only; `_PLAIN_ONLY` ("TƯ") rule kept.
+(5) A protected-token change is demoted to `review_required` EVEN WITH
+re-read image evidence (conservative; the CUÓN/CUỐN lesson) — protected
+preservation is verbatim substring (x≠X counts as touched). (6)
+`vote_candidates` is a minimal `merge_line` port WITHOUT `dictionary_fix`
+/`merge_small` inside (the stage runs the dictionary separately); votes
+only ever emit proposals, never verify. (7) Raw text immutability, no
+synthesized text for empty recognition, deterministic output (no
+timestamps; `proposal_id` = sha256 of content), `llm_calls` hard-forced to
+0 (semantic LLM gate deferred — O3 ownership undecided; spec marks it
+MANDATORY but operator scope for Phase 08 is minimal — recorded here).
+(8) State propagation on empty verification (fixed during review):
+`verify_regions` originally returned `not_applicable` whenever it had 0
+candidates, EVEN when the upstream `RecognitionResult.state` was `failed`
+(missing file / no available engine) — masking the real error and
+inconsistent with `rec_stage.recognize_regions` (Phase 07 propagates
+`failed`/`not_applicable`). Added `_no_verification_state`: upstream
+`failed` ⇒ verification `failed` (CLI rc=1, event level ERROR);
+upstream `not_applicable` (EMF/vector) or success/partial-with-no-text ⇒
+`not_applicable`. Smoke: `verify "missing.jpg"` → `failed`/rc=1 (was
+`not_applicable`/rc=0).
+
+Tests: 64/64 new OK (41 gates parity+feature, 23 stage orchestration incl.
+3 state-propagation regressions); all 66 Phase 07 unit + 3 isolation still
+pass (no Phase 07 logic changed).
+verify-replay smoke over the REAL Phase 07 sanity-20 benchmark artifacts
+(60 files, 0 crash) reproduces Phase 07 candidate counts exactly
+(245 primary_only / 269 adaptive / 486 bounded_compare) with verified=0 by
+design (replay has no pixels → no re-read). Real-`verify` evidence (image
+re-read) awaits operator run. Benchmark not run by agent. Phase 09 not
+implemented. Phase 08 awaits human review.
+
+## C35 — Phase 09 Occlusion & Missing Text Analysis implemented, 18/12/2026 (awaiting human review)
+
+Phase 09 adds a MINIMAL bounded recovery subsystem consuming unresolved
+evidence from Phases 06/07/08 without mutating any upstream payload (raw
+texts preserved; recovery candidates are additions with provenance). New:
+`core/aero/recovery.py`, `core/aero/recovery_stage.py`, controller
+`detect_and_recover`, CLI `tools/aero_recover.py` (recover / recover-replay).
+Operator scope: small implementation, no new dependencies, no model
+downloads, no LLM calls, no generative inpainting, no fabricated text, no
+legacy changes, no production activation, no full regression/benchmark runs.
+
+Key decisions: (1) Classification taxonomy (5 + unknown, definitions written
+in `recovery.py`): `detector_omission` ONLY from explicit gap hints — NEVER
+inferred from empty detection (X7: empty output ≠ no-text; the
+`empty_detection` signal carries `expected_text=None` — the spec schema says
+bool, `None` is the honest value, recorded here — classification unknown,
+disposition review_required, event `empty_detection_not_confirmed_missing`);
+`boundary_clipping` from the Phase 06 `clipped` flag or geometry within
+`margin_px`; `opaque_occlusion` = crop fully uniform; `partial_occlusion` =
+mixed uniform/ink quadrants; `blur_loss` = ink present but low local
+sharpness. Thresholds MIRROR established Phase 06 conventions
+(`blank_range=3`, `blur_limit=90`) as constants in `recovery.py` (numpy-only
+import) — parity asserted by
+`test_thresholds_mirror_phase06_config`, no new fabricated thresholds.
+Deterministic rule order: clipping (geometry) → opaque (ptp) → partial
+(quadrants) → blur (laplacian) → unknown. (2) Recovery candidate states per
+Amendment 3: `verified` ONLY via an injected `reverify` (Phase 08 verify)
+returning verified for that candidate; default `reverify=None` ⇒ candidates
+stop at `inferred` (pixel-grounded, event `reverify_unavailable`). Contextual
+reconstruction deliberately NOT implemented (fabrication risk — recorded in
+LIMITATIONS + uncertainty); methods are redetection and variant retry, both
+requiring real pixels. No text is synthesized when engines return None or
+empty. (3) Opaque occlusion never gets a "see-through" recovery (spec §15) —
+ledger outcome `no_recovery_opaque`, disposition `no_recovery`. (4) Retries
+reuse EXISTING stages only: variant retry over Phase 06 buffers EXCLUDING
+variant_refs already tried (from Phase 07 candidates), local redetection =
+crop source pixels ± `redetect_margin_px` → detector pool → map polygons back
+to global coords. Hard budgets in `RecoveryOptions` (max_gap_signals=8,
+max_redetections=4, max_recognitions=8, max_reverify_calls=4) with events
+`recovery_budget_exhausted`/`recovery_gap_cap_reached` — no retry loops;
+un-attempted gaps are recorded review_required (spec §10: valid result).
+(5) State propagation (Phase 08 lesson applied preemptively): upstream
+`failed` ⇒ recovery `failed` (rc=1); upstream `not_applicable` ⇒
+`not_applicable`; `partial` on budget exhaustion, gap cap, missing pixels
+(`no_pixels` ledger outcome), reverify error, or upstream partial. Honest
+review_required gaps alone still yield `success`. (6) Ledger records EVERY
+attempt including failures; inputs immutable (deepcopy-compared in tests);
+output deterministic (no timestamps); `llm_calls_used=0` fixed. (7) Fixed
+during review: refined classification (pixels/geometry) was used internally
+but gaps still reported the original `unknown` — added `refined{}` map and
+`_gap_dict(..., refined=...)`; the opaque test caught the bug.
+
+Tests: 50/50 new OK (`tests/test_aero_recovery.py` — the 9 operator groups:
+recoverable clipping via redetection, missed-region retry from gap hints,
+unreadable variant retry excluding already-tried refs, real occlusion →
+no_recovery, missing source pixels → no_pixels/review, no-fabrication incl.
+verified-only-via-reverify + reverify error/unresolved/budget-0, hard budget
+enforcement, evidence preservation + ledger provenance, deterministic
+double-run; plus threshold parity, state propagation, empty-detection X7,
+CLI replay). Full unit suite 180/180 OK (66 P07 + 64 P08 + 50 P09);
+isolation 3/3 OK (AST scan auto-covers the new modules — no legacy imports).
+Offline recover-replay smoke over the REAL Phase 07 sanity-20 artifacts
+(mode_adaptive, 20 files via verify-replay): 0 crash; recover states 12
+partial / 3 failed (propagated) / 5 not_applicable; 250 gaps review_required,
+0 recovery candidates (replay has no pixels — correct by design). Real
+`recover` evidence (redetection/variant retry on real engines) awaits
+operator run. Benchmark/full regression not run by agent. Phase 10 not
+implemented. Phase 09 awaits human review.
+
+## C36 — Phase 10 Global Controller & Layout implemented, 18/12/2026 (awaiting human review)
+
+Phase 10 unifies Phases 01–09 behind ONE explicit controller entry point
+(`controller.run_ocr`) with a documented state machine (ARCHITECTURE §4),
+global HARD budgets, boundary-only cancel/timeout, verified-text protection
+and minimal UNCALIBRATED geometry layout. New: `core/aero/layout.py`, CLI
+`tools/aero_controller.py` (run / run-manifest); edited: `controller.py`
+(run_ocr + ControllerOptions/ControllerResult), `budgets.py` (GlobalBudgets +
+apply_global_budgets), `types.py` (ProcessingState += ABORTED/DEGRADED/
+LEGACY_HANDOFF; AeroConfig += level_cap), `recovery_stage.py` (reverify
+wiring). Operator scope: small implementation, no new dependencies, no new
+models, no LLM calls, no legacy changes, no production activation, no
+Phase 11, no full regression/benchmark runs (operator verifies).
+
+Key decisions:
+
+1. Layout is a FLAT module (`core/aero/layout.py`), not the spec's
+   `stages/layout.py` — repo has no `stages/` package for Phase 06+ (flat
+   `recovery.py`/`preprocessing.py` pattern). Pure geometry, deterministic,
+   never raises on valid input; controller wraps in try/except → semantic
+   fallback (spec §10). Columns forced only on clear gaps (centroid gap ≥
+   max(min_col_gap_px, 2.0×median width) AND ≥ 1.2×that threshold, ≥2
+   regions/column, ≥4 regions total); thin/weak gaps → no forcing +
+   `columns_ambiguous` uncertainty. All parameters uncalibrated (P12) —
+   `layout_uncalibrated(P12)` always in uncertainty; drawing suspicion and
+   caption handling are FLAGS only, table structure out of scope (spec §5/§15).
+2. `GlobalBudgets` are COUNTS (inference calls, recovery attempts, pixels
+   for optional consumers, stage_attempts_limit) — time stays ADVISORY
+   (BudgetLedger) per spec §8/§9. `apply_global_budgets` shrinks RECOVERY
+   first and never starves recognition: recognition takes its share (or the
+   whole cap, creating a `RecognitionBudget` if none exists), recovery gets
+   the remainder (0 when recognition is unlimited). `stage_attempts_limit=1`
+   default ⇒ controller never retries a stage (anti-retry-loop); a raised
+   stage is reported, not silently retried. Pixel budget: planning-level
+   enforcement already exists in `resolution.py`; controller only gates the
+   OPTIONAL consumer (recovery redetection) and reports consumption.
+3. Row schema (B.3 states): one row per recognized region consensus +
+   recovery candidates (verified/inferred only — review_required stays a
+   gap, not a row). Text verbatim; proposals live in `alternatives` (never
+   applied — D13); verified rows are never overwritten (garbage flags are
+   added, state kept + `garbage_flagged_verified_kept`); non-verified
+   garbage/empty → review_required. Duplicate (region, text) recovery
+   candidates are suppressed with an event. Region-level duplicates from
+   tile-overlap artifacts are NOT merged (arbitration's job — limitation).
+4. Reverify wiring closes the Phase 09 CLI limitation (C35): recovery_stage
+   now records resolvable `buffer_ref` per candidate (variant key, or
+   `recover:{signal_id}` for redetection crops registered in a LOCAL
+   `buffers_ext` copy — caller dict untouched) and the reverify payload
+   carries `_reverify_buffers`. The controller builds the reverify closure
+   (from injected `verify_fn` or `verify_regions` + adapters) so
+   recovery candidates CAN reach `verified` via cross-engine re-read
+   (Amendment 3) in the full-chain CLI. No adapters/no verify_fn ⇒
+   `reverify_unavailable` event, candidates stay inferred.
+5. Boundaries: cancel (duck-typed `is_set()`/callable) and advisory-timeout
+   are checked ONLY at stage boundaries (spec §8) — never mid-stage. Cancel
+   ⇒ ABORTED with best-so-far rows packed; timeout ⇒ DEGRADED (skip
+   verify/recovery, semantic order). Upstream failed/not_applicable
+   propagates with zero fabricated rows. LEGACY_HANDOFF exists as a state
+   member only (Phase 11 CompatAdapter seam — Phase 10 never imports legacy;
+   isolation AST scan still 3/3).
+6. Evidence pack (B.4) is metadata-only by default (Amendment 7):
+   `final_rows_meta` with `text_sha256` (full rows only when
+   `persist_content=True`). Hashes via `sha256_json` EXCLUDE latency/
+   timestamps (transitions projection) ⇒ stable across runs; transitions
+   keep `latency_ms` for observability. Stage events (recognition/verify/
+   recovery AeroEvents) are merged into ControllerResult.events — complete
+   evidence, originals untouched. Level escalation deferred (no calibration):
+   `level_cap` recorded + `level_cap_recorded` event only.
+
+Tests: `tests/test_aero_layout.py` (17) + `tests/test_aero_controller_full.py`
+(48) = 65 new OK covering the operator groups (stage routing incl.
+propagation + injected-prepared failed state; stage_attempts_limit 1-vs-2;
+global budgets shrink/creation/pixel gate; reverify payload contract +
+availability; verified protection + alternatives + duplicate suppression +
+empty text; coordinate consistency incl. parts-fallback and no-geometry
+last; multi-column order + ambiguous layout through the controller;
+cancel/timeout boundaries; determinism + hash-excludes-latency; input
+immutability + metadata-only pack; unreadable ≠ row). Full unit suite
+267/267 OK (180 prior + 65 new + 22 test_aero_controller); isolation 3/3 OK
+in `.venv-gpu`. Single-image real-engine CLI smoke (1 CAD image,
+`--no-redetect`): state=partial (honest), 16 rows incl. 1 real `verified`
+via cross-engine re-read, 6 transitions complete, layout
+global_lines_yx + uncalibrated flag, pixel consumption reported, stage
+events merged. `run-manifest` benchmark NOT run by agent (operator only).
+Phase 10 awaits human review.
+
+## C37 — Language routing integration (vi → VietOCR, còn lại → Tesseract), 18/12/2026
+
+Operator policy after the A/B verdict (C36-era A/B on 2 GT images): integrate
+engine selection INTO the pipeline — Vietnamese regions read by the diacritic
+engine (VietOCR), everything else by Tesseract. Implemented as POST-CONSENSUS
+language routing, default OFF, CLI `--language-routing`.
+
+Key decisions:
+
+1. Probe = `routing_probe_engine` (default `vietocr_rec`) because paddle rec
+   STRIPS diacritics ('Ca lưi chng mui') — language detection on its output is
+   unreliable (legacy `_language` needs marks/phrases). VietOCR restores marks,
+   so `core/aero/langdetect.py` (faithful port of legacy
+   `hybrid_review._language`: combining marks/đ ⇒ vie; plain `_VIETNAMESE`
+   phrases ⇒ vie; ≥2 `_ENGLISH` words ⇒ eng; else None) runs on VIETOCR text.
+2. Routing engines are NOT in the ladder pool: `route_engine`/`route_run`
+   closures in `rec_stage` init them lazily from the injected `adapters` dict
+   (caller owns), reuse the SAME cache-key + hard-budget + empty-text semantics
+   as the ladder (routed inferences count against `max_inference_calls`), and
+   run at most once per region AFTER consensus.
+3. Merge rule: routed RecCandidate becomes the region consensus
+   (`RegionSummary.consensus_id` swapped, `routed_from` records the superseded
+   id); the first-pass candidate STAYS in `result.candidates` and the
+   controller's `build_rows` puts its text into the row `alternatives`
+   (gate `language_routing`) — evidence preserved, D13 honoured. Missing
+   adapter / probe failure / budget exhaustion ⇒ consensus kept + one-time
+   `language_routing_unavailable` / `language_routing_skipped` events (no
+   guessing).
+4. Two honesty guards on every swap: `digit_mismatch_routed_firstpass`
+   (digit sequences differ — caught real regressions 1870→1876, 20→I) and
+   `word_mismatch_routed_firstpass` (skeleton differs after fold + whitespace
+   strip — caught RAY→TRAY, LUÓI→LƯỚI; spacing-only differences like '/ m2'
+   vs '/m2' are NOT word mismatches). Guards only record reasons/events; the
+   verification stage still decides final row state. TONE-ONLY regressions
+   (THANH KÉO→THANH KẾO) are NOT catchable by these guards — documented
+   limitation, needs the dictionary/LLM gate (O3).
+5. `RecognitionOptions` += `language_routing` (False),
+   `routing_probe_engine="vietocr_rec"`, `routing_nonvi_engine="tesseract_rec"`;
+   `RegionSummary.routed_from: tuple = ()` (+to_dict). CLI adds the engines to
+   the injected adapter pool when the flag is on.
+
+Tests: `tests/test_aero_language_routing.py` (17) — detect_language units incl.
+the no-diacritics limitation; vi/non-vi routing; disabled keeps primary;
+missing probe keeps consensus + event; digit + word mismatch flags;
+diacritic-only difference NOT flagged; budget exhaustion skips routing;
+probe empty falls to non-vi; controller row carries first-pass in
+alternatives. Full unit suite 284/284 OK; isolation 3/3 OK.
+
+Real-engine runs (`--language-routing`, artifacts `p10_cad_routing.json`,
+`p10_baogia_routing.json` under `data/verify/`): quotation GT 59/59 fragments,
+0 digit errors, vi rows with full diacritics ('Cửa lưới chống muỗi Minh Trâm',
+'480.000 đ/m2 (Dưới 1m2: 460.000 đ/ bộ)'), non-vi rows clean via Tesseract
+('website : cuachongmuoi.info' verified); 106/120 rows review_required because
+cross-engine re-reads disagree (honest, noisy). CAD: label diacritics fixed
+('RAY NHÔM TRÊN', 'LƯỚI NHỰA XÉP') but VietOCR introduced regressions
+('THANH KẾO', 'TRAY NHÔM DƯỚI', '1870'→'1876' via Tesseract) — all skeleton-
+level ones flagged by the guards, first-pass preserved in alternatives; the
+tone-only 'THANH KẾO' case remains unflagged (limitation above). Rotated-text
+misses ('2400' left, right vertical label) persist in all engines — detection/
+rotation issue, engine-independent.
+
+## C38 — Rectify-first ladder for measured tilted regions (deskew-first), 18/12/2026
+
+**Context.** Operator test on a site photo (`06.Hien trang/DSC_8714.jpg`,
+text tilted ~8–10°, low contrast) produced garbage rows (`SN`, `Strammers`,
+`CONG TYGOPHA MAY DIN SA GON`). Diagnosis (`.opencode/tmp/photo_diag2.py`)
+showed the rectify machinery ALREADY exists in Phase 06: `preprocessing.route()`
+yields `deskew`/`rectify` variants when `|orientation_deg| >= skew_deg` (2°),
+and the decisions dump confirms `deskew kept inclined_major_axis` on every
+label region. The failure is downstream: `rec_stage.ladder_for()` puts
+`original` first and `POLICY_ADAPTIVE` escalation STOPS at the first
+acceptable rung (`acceptable()` = non-empty text, `retry_below_confidence`
+default None). A poor read of the tilted original therefore blocks the deskew
+rung from ever running — the rectified evidence is computed but never read.
+
+**Decision.** One measured-angle rule, no per-case branches: when the first
+variant (`original`) has measured tilt `|orientation_deg| >=
+deskew_first_angle_deg` (new `RecognitionOptions` field, default 2.0, `None`
+disables) and a `deskew`/`rectify` variant with a buffer exists, `ladder_for`
+moves that rectified variant to the front. Deterministic; straight documents
+(|angle| < 2°) are untouched; `quality=None` (offline replay) is safe. CLI
+adds `--no-deskew-first` for A/B baselines. This is the rec-level half of the
+"one algorithm for rotated text" design: the angle is MEASURED per region from
+minAreaRect geometry, never enumerated.
+
+**Tests.** `tests/test_aero_rec_stage.py::DeskewFirstTests` (5): tilted
+original loses first rung to deskew variant; straight (0.5°) keeps original;
+1.5° below threshold keeps original; `deskew_first_angle_deg=None` keeps
+original; `quality=None` safe. Full suite 289/289 OK.
+
+**Real-engine runs (deskew-first ON, artifacts under `data/verify/`).**
+- CAD `01.Cad/1.jpg` (`p10_cad_df.json`): right vertical label improves from
+  `'20'` (conf 0.60, unrotated misread) to `'THANH NHÔM BNG'` — the rectified
+  rung now wins. Horizontal rows unchanged in kind.
+- Quotation `05.Bao gia/ban-bao-gia-cuoi-luoi.jpg` (`p10_baogia_df.json`):
+  comparator summary IDENTICAL to pre-C38 baseline (EXACT 13 / MARKS_LOST 6 /
+  CHAR_ERR 2 / FUZZY_HI 28 / FUZZY_MID 10, 0 digit errors) — no regression.
+- Photo (`p10_photo_df_result.json`, `p10_photo_df_routing.json`): PARTIAL.
+  Routing now reads `HÒ SƠ THIẾT` with full diacritics (was `HO SƠ THIÊT`),
+  but the label block stays garbage because its DET boxes MERGE the 3 tilted
+  lines into one polygon — deskew fixes the tilt, not the multi-line box
+  (rec assumes 1 line/crop). The global +8° experiment proved DET splits the
+  lines correctly when the whole image is straightened first.
+
+**Known limitation / next step.** The photo residual is a DETECTION-level
+issue: tilted text merges lines at det. Candidate single-algorithm fix:
+page-level deskew — estimate dominant tilt from first-pass det polygon angles
+(area/score-weighted), and if |θ_dom| ≥ threshold re-run detect+preprocess on
+the rotated source, mapping bboxes back for provenance. That requires an
+array seam in detect/preprocess (preprocess currently decodes from `path`),
+hence deferred pending operator review. Rotational det-ensembling (det on
+90°-rotated copies) remains the uniform remedy for det MISSES (e.g. the left
+`2400` dimension), separate from this merge issue.
+
+## C39 — Phase 11: AERO integrated behind the legacy OCR contract (opt-in), 18/12/2026
+
+**Context.** Operator approved Phase 11 (Integration & Production Readiness):
+make AERO (V2) reachable from the app WITHOUT changing any public seam
+(MASTER_SPEC §7, B1–B9) and without activating it by default. Constraints:
+minimal diff, no new dependencies, no fabricated metrics, no automatic
+production activation, single wiring touchpoint, `core/aero` stays isolated
+(no legacy imports), bundled runtime never uses V2 (B9).
+
+**Decision.** Integration lives in a new module `core/aero/compat.py` — the
+ONLY place that sees the legacy `ocr` object, and it sees it through
+INJECTION: `open_ocr` hands the already-built legacy object (and
+`without_accents`) into `build_compat_ocr`; compat never imports
+`core.ocr`/`core.processing`, so IsolationTests still hold for the whole
+`core/aero` package.
+
+- Flag matrix `resolve_flags`, precedence bundled > kill-switch > stage flags
+  > defaults: `SILVER_AERO_ENABLED` (master, default false),
+  `SILVER_AERO_LANGUAGE_ROUTING`, `SILVER_AERO_NO_DESKEW`. Kill-switch = flip
+  the env var; `build_compat_ocr` then returns the legacy object UNCHANGED
+  (identity), so rollback needs no code change.
+- Wiring: one lazy, env-gated block at the end of `open_ocr` (the single
+  touchpoint). Pipeline adds `--aero` (settings round-trip, sets the env var
+  for the OCR subprocess, LLM pattern; never sets it when bundled). Worker
+  forwards `--aero`; GUI gets a checkbox, hidden under bundled runtime.
+- `LegacyCompatAdapter.image`: runs V2 via `run_ocr` (adaptive, paddle_rec
+  primary, tesseract_rec fallback, deskew-first 2°); ANY exception ⇒
+  per-image legacy fallback + in-process event (never raises, never loses the
+  V2 failure silently). `.emf` and both PDF seams delegate to legacy this
+  phase (V2-for-PDF needs an array seam in detect/preprocess — recorded as a
+  limitation). Unknown attributes and `no_marks` delegate to legacy.
+- `RowMapper.map` reproduces the legacy contract exactly: same row schema,
+  same parity filter as `ocr_router` (confidence < minimum or non-alphanumeric
+  ⇒ dropped; empty ⇒ `image_reader` emits the B5 string), `content_no_marks`
+  via the injected accents function (B6), plus `provenance.aero {state,
+  content_hash, evidence_ref}` so V2 rows stay auditable.
+- `audit_aero_rows` implements the mutation guard as DETECTION: downstream
+  edits of verified rows without `provenance.downstream_edit` produce a hash
+  mismatch report (report, not block — no converter redesign).
+- IsolationTests change (deliberate, narrow): the legacy scan gains a
+  one-entry allowlist (`core/ocr/ocr_router.py`) for the wiring, and a new
+  test pins that the touchpoint is exactly one import, LAZY (inside a
+  function, ancestor-checked via AST), env-gated and bundled-blocked. Every
+  other legacy file remains absolutely forbidden from referencing AERO.
+
+**Tests.** `tests/test_aero_integration.py` (36): flag matrix + precedence,
+rollback identity, RowMapper parity/schema/no_marks/empty, mutation
+detection + downstream-edit flag, per-image fallback, PDF/EMF delegation,
+privacy (events carry no text, no disk writes, `AeroConfig.persist_content`
+default False, default runner passes recognition options), wiring
+(default→legacy, opt-in→adapter, bundled→legacy). Isolation: +1 new test.
+Full AERO suite 326/326 OK. No full regression or benchmarks run (spec:
+operator verifies).
+
+**Benchmark tool.** `tools/aero_bench.py run|evaluate`: A/B legacy vs AERO
+through the seam — cold/warm latency, RSS delta, coverage, failures,
+fallbacks; accuracy ONLY with verified GT (`--gt`), otherwise null with
+reason. One-image smoke (NOT a benchmark): legacy 4 rows vs AERO 8 rows,
+0 fallbacks; RSS delta ~50MB legacy vs ~851MB AERO — AERO loads additional
+pipeline models; recorded as a production consideration.
+
+**Consequences / pending approvals.**
+1. Production default stays LEGACY. Flipping the default to V2 requires A/B
+   sign-off (baseline legs A2 + GT annotation A3) — not done here.
+2. The mutation-guard hook at `fill_silver` (X2/A6/P10) is an external
+   touchpoint: approval requested before any code there is touched; detection
+   is available now via `audit_aero_rows`.
+3. PDF V2 and page-level deskew (C38 residual) both wait on the same array
+   seam in detect/preprocess — approval requested, not implemented.
+4. Privacy preserved: `persist_content=False` (Amendment 7) is never enabled
+   by the adapter; events are in-process metadata only.

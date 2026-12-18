@@ -128,6 +128,15 @@ def open_ocr(mode, minimum, device="cpu", *, tesseract_path=None, tesseract_lang
             print("OCR ảnh tự động đọc lại tiếng Việt bằng VietOCR CPU và tiếng Anh bằng Tesseract", flush=True)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             warnings.warn(f"Bỏ qua VietOCR/Tesseract đọc lại: {error}", RuntimeWarning)
+    # Phase 11 — seam tích hợp AERO DUY NHẤT (MASTER_SPEC §7): opt-in qua env,
+    # bundled runtime không bao giờ V2 (B9). Adapter nhận legacy object qua
+    # injection — core/aero không import core.ocr (isolation).
+    if (os.environ.get("SILVER_AERO_ENABLED") == "1"
+            and os.environ.get("SILVER_BUNDLED_RUNTIME") != "1"):
+        from core.aero.compat import build_compat_ocr
+
+        ocr = build_compat_ocr(ocr, minimum=minimum, no_marks=no_marks,
+                               accents_fn=without_accents)
     return ocr
 
 # tạo ra các ô (tiles) từ hình ảnh dựa trên chiều rộng, chiều cao, kích thước ô và bước nhảy.

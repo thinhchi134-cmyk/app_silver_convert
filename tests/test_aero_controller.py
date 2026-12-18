@@ -241,8 +241,9 @@ class IsolationTests(unittest.TestCase):
     docstring (bài học: regex cũ bắt cả chữ "import paddle" trong ghi chú).
     """
 
-    # module được phép import paddle/paddleocr (adapter wrapper, spec Phase 03 §7)
-    PADDLE_ALLOWLIST = {"det_paddle_ppocr.py"}
+    # module được phép import paddle/paddleocr (adapter wrapper, spec Phase 03 §7;
+    # Phase 07 bổ sung rec_paddle.py — cùng chính sách: wrapper public API, lazy)
+    PADDLE_ALLOWLIST = {"det_paddle_ppocr.py", "rec_paddle.py"}
     # root module legacy/cấm hoàn toàn trong core/aero
     FORBIDDEN_ROOTS = {"app", "pipeline", "ocr_router", "vietocr", "paddle", "paddleocr"}
     FORBIDDEN_CORE_SUB = {"ocr", "processing", "pipeline", "agents"}
@@ -283,6 +284,11 @@ class IsolationTests(unittest.TestCase):
             return [a.name for a in node.names]
         return [node.module or ""]
 
+    # Phase 11: đúng MỘT điểm chạm legacy→AERO được phép tồn tại — wiring opt-in
+    # trong open_ocr (MASTER_SPEC §7 "single wiring touchpoint"). Mọi file khác
+    # vẫn cấm tuyệt đối; wiring phải LAZY (trong function) và gated bằng env.
+    LEGACY_AERO_WIRING_ALLOWLIST = {"core/ocr/ocr_router.py"}
+
     def test_legacy_code_does_not_import_aero(self):
         pattern = re.compile(r"core\.aero|from core import aero|import aero_profile")
         roots = [REPO_ROOT / "core", REPO_ROOT / "app"]
@@ -291,13 +297,48 @@ class IsolationTests(unittest.TestCase):
             if not root.exists():
                 continue
             for py in root.rglob("*.py"):
-                if "core/aero" in py.as_posix().replace("\\", "/"):
+                rel = py.relative_to(REPO_ROOT).as_posix()
+                if rel.startswith("core/aero/"):
+                    continue
+                if rel in self.LEGACY_AERO_WIRING_ALLOWLIST:
                     continue
                 scanned += 1
                 text = py.read_text(encoding="utf-8", errors="replace")
                 self.assertIsNone(pattern.search(text),
                                   f"{py} tham chiếu AERO — vi phạm cách ly")
         self.assertGreater(scanned, 0)
+
+    def test_aero_wiring_is_single_lazy_env_gated_touchpoint(self):
+        """Điểm chạm duy nhất phải: (a) nằm đúng allowlist, (b) LAZY trong
+        function (import core.aero không kéo AERO vào process lúc import
+        module), (c) gated SILVER_AERO_ENABLED và chặn bundled (B9)."""
+        rel = "core/ocr/ocr_router.py"
+        py = REPO_ROOT / rel
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        aero_imports = []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                         else [node.module or ""])
+                for name in names:
+                    if name.startswith("core.aero"):
+                        aero_imports.append(node)
+        self.assertEqual(len(aero_imports), 1,
+                         f"{rel} phải có đúng một import core.aero (wiring seam)")
+        node = aero_imports[0]
+        # lazy: nằm trong function (xuyên qua các statement lồng nhau), không
+        # phải top-level module — truy vết toàn bộ tổ tiên của node import
+        parents = {child: parent for parent in ast.walk(tree)
+                   for child in ast.iter_child_nodes(parent)}
+        ancestors, cur = [], node
+        while cur in parents:
+            cur = parents[cur]
+            ancestors.append(cur)
+        self.assertTrue(any(isinstance(n, ast.FunctionDef) for n in ancestors),
+                        f"{rel}: import core.aero phải nằm trong function (lazy)")
+        text = py.read_text(encoding="utf-8")
+        self.assertIn("SILVER_AERO_ENABLED", text)
+        self.assertIn("SILVER_BUNDLED_RUNTIME", text)
 
     def test_aero_config_disabled_by_default(self):
         self.assertFalse(AeroConfig().enabled)
