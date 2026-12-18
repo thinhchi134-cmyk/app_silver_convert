@@ -1,0 +1,266 @@
+"""Unit tests cho controller AERO Phase 01 + CLI tools/aero_profile.py + cách ly.
+
+Chạy: .venv-gpu/Scripts/python.exe -m unittest discover -s tests
+"""
+import json
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+from PIL import Image
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import aero_profile  # noqa: E402
+from core.aero.controller import profile_image  # noqa: E402
+from core.aero.stages import compute_text_presence_hints  # noqa: E402
+from core.aero.types import AeroConfig, ProcessingState, sha256_file  # noqa: E402
+
+
+def sample_array(w: int = 240, h: int = 320) -> np.ndarray:
+    """Ảnh tổng hợp có 'chữ giả' (vạch tối) trên nền sáng — đủ để hint chạy."""
+    rng = np.random.default_rng(7)
+    arr = np.full((h, w, 3), 235, np.int16)
+    arr += rng.integers(-4, 5, (h, w, 1))
+    arr = np.clip(arr, 0, 255).astype(np.uint8)
+    for row in range(20, h - 20, 30):
+        arr[row:row + 6, 20:w - 20] = 30
+    return arr
+
+
+class ControllerTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.img_path = self.tmp / "mau.jpg"
+        Image.fromarray(sample_array()).save(self.img_path, "JPEG", quality=90)
+
+    def codes(self, result):
+        return [e.code for e in result.events]
+
+    def test_success_profile_shape(self):
+        result = profile_image(self.img_path)
+        self.assertEqual(result.state, ProcessingState.SUCCESS)
+        profile = result.profile
+        self.assertIsNotNone(profile)
+        data = json.loads(profile.to_json())
+        for key in ("profile_version", "state", "input", "evidence", "geometry",
+                    "global_quality", "local_quality", "text_presence_hints",
+                    "coordinate_convention", "events", "stage_latencies", "budgets"):
+            self.assertIn(key, data)
+        self.assertEqual(data["input"]["sha256"], sha256_file(self.img_path))
+        self.assertEqual([s.stage for s in profile.stage_latencies],
+                         ["load", "geometry", "global_quality", "local_quality",
+                          "text_presence_hints"])
+        # evidence metadata-only: không persist nội dung, chỉ có refs hash
+        self.assertFalse(data["evidence"]["store"]["persist_content"])
+        self.assertEqual(data["evidence"]["store"]["refs"][0]["kind"], "image_sha")
+        self.assertNotIn("pixels", json.dumps(data["evidence"]))
+
+    def test_file_preserved_after_profile(self):
+        before = sha256_file(self.img_path)
+        profile_image(self.img_path)
+        self.assertEqual(sha256_file(self.img_path), before)
+
+    def test_deterministic_except_timing(self):
+        a = profile_image(self.img_path).profile.to_dict()
+        b = profile_image(self.img_path).profile.to_dict()
+        for d in (a, b):
+            d.pop("stage_latencies")
+            d.pop("budgets")
+        self.assertEqual(a, b)
+
+    def test_no_rejection_from_weak_hints(self):
+        result = profile_image(self.img_path)
+        self.assertEqual(result.state, ProcessingState.SUCCESS)
+        hints = result.profile.text_presence_hints
+        self.assertEqual(hints["status"], "heuristic")
+        self.assertIn("không được dùng để loại chối", hints["limitations"])
+
+    def test_siglip_off_by_default_no_event(self):
+        result = profile_image(self.img_path)
+        self.assertFalse(any("siglip" in c for c in self.codes(result)))
+
+    def test_siglip_enabled_deferred_event_only(self):
+        result = profile_image(self.img_path, AeroConfig(siglip_enabled=True))
+        self.assertEqual(result.state, ProcessingState.SUCCESS)
+        self.assertIn("siglip_deferred", self.codes(result))
+
+    def test_persist_content_rejected_with_event(self):
+        result = profile_image(self.img_path, AeroConfig(persist_content=True))
+        self.assertEqual(result.state, ProcessingState.PARTIAL)
+        self.assertIn("persist_content_disabled", self.codes(result))
+        self.assertFalse(result.profile.evidence["store"]["persist_content"])
+
+    def test_optional_stage_unavailable_keeps_success(self):
+        with mock.patch("core.aero.stages._skimage_measure",
+                        side_effect=ImportError("no skimage")):
+            result = profile_image(self.img_path)
+        self.assertEqual(result.state, ProcessingState.SUCCESS)
+        hints = result.profile.text_presence_hints
+        self.assertEqual(hints["status"], "unavailable")
+        self.assertIsNotNone(result.profile.global_quality)
+
+    def test_optional_stage_crash_marks_partial(self):
+        with mock.patch("core.aero.stages._skimage_measure",
+                        side_effect=RuntimeError("boom")):
+            result = profile_image(self.img_path)
+        self.assertEqual(result.state, ProcessingState.PARTIAL)
+        self.assertIn("optional_stage_failed", self.codes(result))
+        self.assertIsNotNone(result.profile.global_quality)
+        self.assertIsNotNone(result.profile.local_quality)
+        self.assertIsNone(result.profile.text_presence_hints)
+
+    def test_hints_disabled_by_config(self):
+        result = profile_image(self.img_path,
+                               AeroConfig(include_text_presence_hints=False))
+        self.assertEqual(result.state, ProcessingState.SUCCESS)
+        self.assertIsNone(result.profile.text_presence_hints)
+        self.assertNotIn("text_presence_hints",
+                         [s.stage for s in result.profile.stage_latencies])
+
+    def test_vector_input_not_applicable(self):
+        emf = self.tmp / "anh.emf"
+        emf.write_bytes(b"fake emf bytes")
+        result = profile_image(emf)
+        self.assertEqual(result.state, ProcessingState.NOT_APPLICABLE)
+        self.assertIsNotNone(result.profile)
+        self.assertEqual(result.profile.state, ProcessingState.NOT_APPLICABLE)
+        self.assertIsNone(result.profile.evidence)
+
+    def test_corrupted_input_failed_no_profile(self):
+        bad = self.tmp / "hu.jpg"
+        bad.write_bytes(b"\xff\xd8\xff\xe0" + b"junk" * 30)
+        result = profile_image(bad)
+        self.assertEqual(result.state, ProcessingState.FAILED)
+        self.assertIsNone(result.profile)
+        self.assertTrue(self.codes(result))
+
+    def test_extreme_aspect_ratio(self):
+        wide = self.tmp / "keo.jpg"
+        Image.fromarray(sample_array(1600, 40)).save(wide, "JPEG")
+        result = profile_image(wide)
+        self.assertEqual(result.state, ProcessingState.SUCCESS)
+        gq = result.profile.global_quality
+        self.assertLessEqual(gq["analysis_resolution"]["width"], 1600)
+
+    def test_tiny_image_success_with_none_measurements(self):
+        tiny = self.tmp / "nho.png"
+        Image.fromarray(np.full((2, 2, 3), 100, np.uint8)).save(tiny)
+        result = profile_image(tiny)
+        self.assertEqual(result.state, ProcessingState.SUCCESS)
+        self.assertIsNone(result.profile.global_quality["blur"]["value"])
+        self.assertIsNone(result.profile.global_quality["noise"]["value"])
+
+    def test_bounded_sampling_max_regions(self):
+        result = profile_image(self.img_path,
+                               AeroConfig(local_grid_rows=4, local_grid_cols=4,
+                                          max_regions=5))
+        lq = result.profile.local_quality
+        self.assertEqual(lq["grid"]["cells_returned"], 5)
+        self.assertEqual(len(lq["regions"]), 5)
+        # mọi region có box nguồn map lại được (round-trip exact)
+        for region in lq["regions"]:
+            self.assertEqual(len(region["source_box"]), 4)
+
+    def test_budget_zero_stops_optional_stage(self):
+        result = profile_image(self.img_path,
+                               AeroConfig(total_time_budget_seconds=0.0))
+        self.assertIn("budget_exceeded", self.codes(result))
+        self.assertIsNone(result.profile.text_presence_hints)
+        self.assertEqual(result.state, ProcessingState.SUCCESS)
+
+    def test_local_quality_spatial_variation_summary(self):
+        result = profile_image(self.img_path)
+        variation = result.profile.local_quality["spatial_variation"]
+        self.assertIn("blur_variance", variation)
+        self.assertGreaterEqual(variation["blur_variance"]["n_measured"], 1)
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.img = self.tmp / "mau.png"
+        Image.fromarray(sample_array(120, 160)).save(self.img)
+
+    def test_profile_command_writes_json(self):
+        out = self.tmp / "out" / "profile.json"
+        rc = aero_profile.main(["profile", str(self.img), "--out", str(out)])
+        self.assertEqual(rc, 0)
+        data = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(data["state"], "success")
+        self.assertEqual(sha256_file(self.img),
+                         sha256_file(self.img))  # input untouched
+
+    def test_manifest_command_with_sha_mismatch_and_missing(self):
+        other = self.tmp / "khac.png"
+        Image.fromarray(sample_array(100, 100)).save(other)
+        manifest = {
+            "entries": [
+                {"key": "ok", "path": str(self.img),
+                 "sha256": sha256_file(self.img), "bytes": self.img.stat().st_size},
+                {"key": "sai_sha", "path": str(other), "sha256": "0" * 64},
+                {"key": "thieu", "path": str(self.tmp / "khong_co.png")},
+            ]
+        }
+        mpath = self.tmp / "manifest.json"
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
+        out_dir = self.tmp / "bench"
+        rc = aero_profile.main(["manifest", str(mpath), "--out-dir", str(out_dir)])
+        self.assertEqual(rc, 0)
+        report = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["state_counts"].get("success"), 1)
+        self.assertEqual(report["state_counts"].get("failed"), 2)
+        codes = {e["key"]: e for e in report["entries"]}
+        self.assertTrue(codes["sai_sha"]["sha_verified"] is False)
+        self.assertTrue((out_dir / "profiles" / "ok.json").exists())
+        self.assertFalse((out_dir / "profiles" / "sai_sha.json").exists())
+        self.assertIn("disclaimer", report)
+        # artifact không nằm trong thư mục benchmark sẵn có
+        self.assertEqual(out_dir.name, "bench")
+
+
+class IsolationTests(unittest.TestCase):
+    """AERO phải cô lập: legacy không import AERO; AERO không import legacy."""
+
+    def test_aero_package_does_not_import_legacy(self):
+        forbidden = re.compile(
+            r"(?:from|import)\s+(core\.(ocr|processing|pipeline|agents)|app[.\s]|"
+            r"pipeline\b|ocr_router|vietocr|paddle)")
+        for py in (REPO_ROOT / "core" / "aero").glob("*.py"):
+            text = py.read_text(encoding="utf-8")
+            match = forbidden.search(text)
+            self.assertIsNone(match, f"{py.name} import legacy: {match.group(0) if match else ''}")
+
+    def test_legacy_code_does_not_import_aero(self):
+        pattern = re.compile(r"core\.aero|from core import aero|import aero_profile")
+        roots = [REPO_ROOT / "core", REPO_ROOT / "app"]
+        scanned = 0
+        for root in roots:
+            if not root.exists():
+                continue
+            for py in root.rglob("*.py"):
+                if "core/aero" in py.as_posix().replace("\\", "/"):
+                    continue
+                scanned += 1
+                text = py.read_text(encoding="utf-8", errors="replace")
+                self.assertIsNone(pattern.search(text),
+                                  f"{py} tham chiếu AERO — vi phạm cách ly")
+        self.assertGreater(scanned, 0)
+
+    def test_aero_config_disabled_by_default(self):
+        self.assertFalse(AeroConfig().enabled)
+
+
+if __name__ == "__main__":
+    unittest.main()

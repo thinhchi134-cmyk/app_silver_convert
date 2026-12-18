@@ -1,0 +1,10 @@
+"""AERO OCR V2 — package cô lập (Phase 01: Minimal Foundation + Image Intelligence).
+
+Quy tắc cách ly (MASTER_SPEC/ARCHITECTURE): package này không import app/,
+pipeline/, core/ocr/, core/processing/ trong production flow; legacy không biết
+AERO tồn tại. `AeroConfig.enabled` mặc định False — V2 không tự bật.
+Evidence chỉ lưu METADATA mặc định (Amendment 7, DEVELOPMENT_RULES 7.4):
+không persist ảnh khách hàng/crops/text trích xuất cho tới khi có privacy policy.
+"""
+
+AERO_VERSION = "01"
