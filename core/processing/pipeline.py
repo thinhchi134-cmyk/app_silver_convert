@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 
 from core.source.manifest import read_jobs
 from core.source.folder_scanner import scan_folder
+from core.source.local_client import file_index, resolve_file
 from core.source.exclusions import excluded_record
 from core.source.smb_client import resolve_share
 from core.processing.job_state import (
@@ -21,6 +22,7 @@ from core.processing.job_state import (
     save_batch_errors, save_json, summarize, summarize_errors,
 )
 from core.ai.ai_client import DEFAULT_MODEL, OllamaClient
+from core.ai.agents import ROLES, run_agents
 from core.processing.pause import FILE_PAUSE_REQUEST, PAUSE_REQUEST, PAUSED_EXIT_CODE
 from core.processing.job_history import checkpoint_path, job_identity, lock_job
 from core.processing.record_progress import emit_record
@@ -68,12 +70,23 @@ def run(options):
                 pass
         except OSError as error:
             raise ValueError(f"Không dùng được thư mục giải nén tạm {options.archive_temp_dir}: {error}") from error
+    if options.agents:
+        OllamaClient(options.agents["model"]).check(vision=False)
     if options.vlm:
         try:
             OllamaClient(options.vlm_model).check()
         except (OSError, ValueError, KeyError) as error:
             raise ValueError(
                 f"AI đã bật nhưng Ollama hoặc model {options.vlm_model} chưa sẵn sàng. "
+                f"Mở Ollama và kiểm tra model trước khi chạy. Chi tiết: {error}"
+            ) from error
+    if options.llm_diacritic:
+        from core.ai.ocr_diacritic import DiacriticFixer
+        try:
+            DiacriticFixer(options.llm_model)
+        except (OSError, ValueError, KeyError) as error:
+            raise ValueError(
+                f"LLM gán dấu đã bật nhưng Ollama hoặc model {options.llm_model} chưa sẵn sàng. "
                 f"Mở Ollama và kiểm tra model trước khi chạy. Chi tiết: {error}"
             ) from error
     job_id = job_identity(output)
@@ -154,10 +167,22 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
     }
     if options.vlm:
         settings.update(vlm_model=options.vlm_model, vlm_limit=options.vlm_limit)
+    if options.llm_diacritic:
+        settings.update(llm_model=options.llm_model, llm_limit=options.llm_limit)
+    if options.font_agents:
+        settings.update(font_agents=True, font_model=options.font_model)
+    if options.file_describe:
+        settings.update(file_describe=True, describe_model=options.describe_model)
+    if options.semantic_review:
+        settings.update(semantic_review=True, semantic_model=options.semantic_model)
+    if options.similar_files:
+        settings["similar_files"] = True
     if options.verify_source:
         settings["verify_source"] = True
     elif options.resume and "verify_source" in state["settings"]:
         settings["verify_source"] = False
+    if options.agents:
+        settings["agents"] = options.agents
     if options.proposed_labels:
         settings["proposed_labels"] = True
     if options.test_limit is not None:
@@ -214,11 +239,29 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
     project_totals = Counter(batch["project"] for batch, _, _ in jobs) if layout else Counter()
     project_files = Counter()
     project_files_saved = Counter()
+    by_name, by_relative = file_index(raw)
+    match_counts = {}
+    for batch, template, _ in jobs:
+        matched = 0
+        with template.open(encoding="utf-8-sig") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                path, _ = resolve_file(json.loads(line), raw, by_name, by_relative)
+                if path is not None:
+                    matched += 1
+        match_counts[batch["batch_id"]] = matched
+    output.mkdir(parents=True, exist_ok=True)
+    save_json(output / "skipped_batches.json", {
+        "batch_ids": [batch["batch_id"] for batch, _, _ in jobs
+                      if not match_counts.get(batch["batch_id"], batch["record_count"])],
+    })
     if layout:
         for batch, _, _ in jobs:
-            project_files[batch["project"]] += batch["record_count"]
+            matched = match_counts.get(batch["batch_id"], batch["record_count"])
+            project_files[batch["project"]] += matched
             if batch["batch_id"] in completed:
-                project_files_saved[batch["project"]] += batch["record_count"]
+                project_files_saved[batch["project"]] += matched
     project_done = Counter(
         batch["project"] for batch, _, _ in jobs if layout and batch["batch_id"] in completed
     )
@@ -232,8 +275,9 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                     if report.is_file():
                         remaining -= json.loads(report.read_text(encoding="utf-8")).get("calls", 0)
     progress(
-        "job", total=sum(batch["record_count"] for batch, _, _ in jobs),
-        done=sum(batch["record_count"] for batch, _, _ in jobs if batch["batch_id"] in completed),
+        "job", total=sum(match_counts.get(batch["batch_id"], batch["record_count"]) for batch, _, _ in jobs),
+        done=sum(match_counts.get(batch["batch_id"], batch["record_count"])
+                 for batch, _, _ in jobs if batch["batch_id"] in completed),
     )
     if options.resume:
         log_event(log, f"Tiếp tục job. Đã hoàn tất {len(completed)}/{len(jobs)} lô.")
@@ -245,6 +289,12 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         if batch["batch_id"] in completed:
             if not (directory / "silver_filled.jsonl").is_file():
                 raise ValueError(f"Thiếu kết quả của lô đã đánh dấu hoàn tất: {batch['batch_id']}")
+            continue
+        matched = match_counts.get(batch["batch_id"], batch["record_count"])
+        if not matched:
+            log_event(log, f"Bỏ qua lô {number}/{len(jobs)}: {batch['record_count']} tệp không đối chiếu được trong thư mục nguồn.")
+            progress("batch", number=number, total=len(jobs), group=batch["processing_group"],
+                     project=batch.get("project"), files=0)
             continue
         if (output / PAUSE_REQUEST).is_file() or (output / FILE_PAUSE_REQUEST).is_file():
             return pause_job(output, job, jobs, completed, checkpoint, state, log)
@@ -263,13 +313,31 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
             else:
                 calls = process_batch(options, raw, oda, tesseract, batch, template, directory, number, len(jobs), log, remaining,
                                       pause_file=output / FILE_PAUSE_REQUEST, reuse=reuse)
-            if options.proposed_labels:
+            if options.proposed_labels or options.agents:
                 state.pop("paused_batch", None)
                 state.update(label_batch=batch["batch_id"], label_batch_calls=calls, status="running")
                 save_json(checkpoint, state)
-                log_event(log, f"Đề xuất nhãn cho lô {number}/{len(jobs)}: {batch['batch_id']}")
-                if not label_batch(directory, output / FILE_PAUSE_REQUEST):
-                    write_report(output, jobs, completed, batch["batch_id"])
+                if options.agents:
+                    log_event(log, f"Chạy Agent Ollama cho lô {number}/{len(jobs)}")
+                    def agent_event(event):
+                        stage = ROLES.get(event["role"], "Agent")
+                        name = event["name"]
+                        if event["member"]:
+                            name += " → " + event["member"]
+                        quota = event["limit"] or "∞"
+                        line = (f"Lô {number}/{len(jobs)} · AI đã lưu {event['saved']}/{event['total']} "
+                                f"· {name} · {stage} · {event['message']} · {event['seconds']}s "
+                                f"· Gọi {event['calls']}/{quota} · Cache {event['hits']}")
+                        log_event(log, " ".join(line.splitlines()))
+                        progress("agent", **event, stage=stage, batch=number, batches=len(jobs))
+                    done = run_agents(directory, output / FILE_PAUSE_REQUEST, options.agents,
+                                      options.proposed_labels, notify=agent_event, total=batch["record_count"])
+                else:
+                    log_event(log, f"Đề xuất nhãn cho lô {number}/{len(jobs)}: {batch['batch_id']}")
+                    done = label_batch(directory, output / FILE_PAUSE_REQUEST)
+                if not done:
+                    if options.proposed_labels:
+                        write_report(output, jobs, completed, batch["batch_id"])
                     return pause_job(output, job, jobs, completed, checkpoint, state, log)
                 filled = directory / "silver_filled.jsonl"
                 for stage, folder in (("index", "search"), ("finalize", "handoff")):
@@ -283,7 +351,11 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                     for previous in directory.glob("anh-*-part-*.jsonl"):
                         retain_partial(output, previous)
                     run_command(["node", str(ENGINE / "split_image_ocr_results.mjs"), str(filled)], log)
-                write_report(output, jobs, completed | {batch["batch_id"]})
+                if options.proposed_labels:
+                    write_report(output, jobs, completed | {batch["batch_id"]})
+            if options.agents or batch["processing_group"] in {"anh-ocr", "pdf"}:
+                from core.processing.ocr_review import export_clean_content
+                export_clean_content(directory / "silver_filled.jsonl")
             save_batch_errors(directory)
             if options.vlm_limit:
                 remaining -= calls
@@ -315,7 +387,7 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         if state.get("paused_batch") == batch["batch_id"]:
             state.pop("paused_batch")
         save_json(checkpoint, state)
-        if options.proposed_labels:
+        if options.proposed_labels or options.agents:
             (directory / "labels.input.jsonl").unlink(missing_ok=True)
         progress("jsonl_saved", path=str(directory / "silver_filled.jsonl"))
         if os.environ.get("SILVER_PROGRESS") == "1":
@@ -327,7 +399,7 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         summarize_errors(job, jobs, completed)
         if project:
             project_done[project] += 1
-            project_files_saved[project] += batch["record_count"]
+            project_files_saved[project] += matched
             progress("project", name=project, number=project_positions[project],
                      total=len(project_totals), done=project_done[project], batches=project_totals[project],
                      files=project_files[project], files_saved=project_files_saved[project])
@@ -406,9 +478,9 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
         args.extend(["--oda-path", str(oda)])
     if getattr(options, "archive_temp_dir", None):
         args.extend(["--archive-temp-dir", str(options.archive_temp_dir)])
-    if use_vlm or options.proposed_labels:
+    if use_vlm or options.proposed_labels or options.agents:
         args.append("--defer-handoff")
-    if ai_budget_available:
+    if ai_budget_available and not (options.agents and "spell" in options.agents["roles"]):
         args.extend([
             "--proofread-text", "--proofread-model", options.vlm_model,
             "--proofread-limit", str(remaining),
@@ -423,6 +495,11 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
             log_event(log, "Máy chưa có Tesseract. Tiếp tục đọc nội dung có sẵn và metadata.")
         if tesseract:
             args.extend(["--tesseract-path", str(tesseract), "--tesseract-languages", options.tesseract_languages])
+        if options.llm_diacritic:
+            os.environ["SILVER_OCR_LLM_DIACRITIC"] = "1"
+            os.environ["SILVER_OCR_LLM_MODEL"] = options.llm_model
+            os.environ["SILVER_OCR_LLM_LIMIT"] = str(options.llm_limit)
+            os.environ["SILVER_OCR_LLM_AUDIT"] = str(directory / "llm_audit.jsonl")
     log_event(log, f"Lô {number}/{total}: {batch['batch_id']} ({batch['record_count']} bản ghi)")
     run_command([sys.executable, "-m", "silver_transfer", *args], log, cwd=ENGINE)
     filled = directory / "silver_filled.jsonl"
@@ -455,11 +532,87 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
         ], log, cwd=ENGINE)
         report = json.loads((directory / "vlm_usage.json").read_text(encoding="utf-8"))
         calls += report.get("calls", 0)
-    if use_vlm or options.proposed_labels:
+    if options.font_agents:
+        font_report = directory / "font_report.jsonl"
+        font_audit = directory / "font_repair_audit.jsonl"
+        detect_usage = directory / "font_detect_usage.json"
+        repair_usage = directory / "font_repair_usage.json"
+        progress("font", target=str(filled))
+        run_command([
+            sys.executable, "-m", "core.ai.font_detect", "--silver", str(filled),
+            "--out", str(font_report), "--model", options.font_model,
+            "--usage", str(detect_usage),
+        ], log, cwd=ENGINE)
+        run_command([
+            sys.executable, "-m", "core.ai.font_repair", "--silver", str(filled),
+            "--report", str(font_report), "--audit", str(font_audit),
+            "--in-place", "--usage", str(repair_usage),
+        ], log, cwd=ENGINE)
+        detect_info = json.loads(detect_usage.read_text(encoding="utf-8"))
+        repair_info = json.loads(repair_usage.read_text(encoding="utf-8"))
+        log_event(log,
+                  f"Sửa font: nghi vấn {detect_info.get('chunks_suspect', 0)} chunk "
+                  f"trong {detect_info.get('files_damaged', 0)}/{detect_info.get('files_scanned', 0)} file, "
+                  f"đã khôi phục {repair_info.get('accepted', 0)} chunk, "
+                  f"cờ xem lại {repair_info.get('rejected', 0)} chunk; "
+                  f"debug: {font_audit}")
+    if options.file_describe:
+        describe_audit = directory / "file_describe_audit.jsonl"
+        describe_usage = directory / "file_describe_usage.json"
+        progress("describe", target=str(filled))
+        run_command([
+            sys.executable, "-m", "core.ai.file_describe", "--silver", str(filled),
+            "--raw-root", str(raw), "--audit", str(describe_audit),
+            "--in-place", "--usage", str(describe_usage),
+            "--model", options.describe_model,
+        ] + (["--oda-path", str(oda)] if oda else []), log, cwd=ENGINE)
+        describe_info = json.loads(describe_usage.read_text(encoding="utf-8"))
+        rejected = (describe_info.get("rejected_empty", 0)
+                    + describe_info.get("rejected_grounding", 0)
+                    + describe_info.get("rejected_mismatch", 0))
+        flagged = describe_info.get("uncertain", 0) + describe_info.get("check_unavailable", 0)
+        log_event(log,
+                  f"Mô tả file: {describe_info.get('accepted', 0)}/{describe_info.get('records', 0)} "
+                  f"record có detail mới, từ chối {rejected}, cờ {flagged}; "
+                  f"debug: {describe_audit}")
+    if options.semantic_review:
+        semantic_audit = directory / "semantic_review_audit.jsonl"
+        semantic_usage = directory / "semantic_review_usage.json"
+        progress("semantic", target=str(filled))
+        run_command([
+            sys.executable, "-m", "core.ai.semantic_review", "--silver", str(filled),
+            "--audit", str(directory / "llm_audit.jsonl"),
+            "--corrections", str(directory / "text_corrections.json"),
+            "--audit-out", str(semantic_audit),
+            "--in-place", "--usage", str(semantic_usage),
+            "--model", options.semantic_model,
+        ], log, cwd=ENGINE)
+        semantic_info = json.loads(semantic_usage.read_text(encoding="utf-8"))
+        kept_total = (semantic_info.get("kept", 0)
+                      + semantic_info.get("kept_low_confidence", 0)
+                      + semantic_info.get("grounding_failed", 0))
+        log_event(log,
+                  f"Hiệu đính constrained: {semantic_info.get('applied_chunks', 0)}/"
+                  f"{semantic_info.get('candidate_chunks', 0)} chunk bị cờ đã sửa, giữ nguyên "
+                  f"{kept_total}, token hiếm có ứng viên "
+                  f"{semantic_info.get('rare_tokens_seen', 0)}; debug: {semantic_audit}")
+    if options.similar_files:
+        similar_usage = directory / "similar_files_usage.json"
+        progress("similar", target=str(filled))
+        run_command([
+            sys.executable, "-m", "core.processing.similar_files",
+            "--silver", str(filled), "--in-place", "--usage", str(similar_usage),
+        ], log, cwd=ENGINE)
+        similar_info = json.loads(similar_usage.read_text(encoding="utf-8"))
+        log_event(log,
+                  f"File tương tự: {similar_info.get('records_with_similar', 0)}/"
+                  f"{similar_info.get('records', 0)} record có similar_files "
+                  f"trong {similar_info.get('folders', 0)} folder chung")
+    if use_vlm or options.proposed_labels or options.agents:
         from core.processing.ocr_review import separate_image_ocr_details
 
         separate_image_ocr_details(filled)
-    if options.proposed_labels:
+    if options.proposed_labels or options.agents:
         return calls
     if use_vlm:
         for args, folder in ((["index", "build"], "search"), (["finalize"], "handoff")):
@@ -482,6 +635,7 @@ def restore_options(options):
     options.test_limit = settings.get("test_limit")
     options.verify_source = options.verify_source or settings.get("verify_source", False)
     options.proposed_labels = settings.get("proposed_labels", False)
+    options.agents = settings.get("agents")
     options.oda_path = Path(settings["oda"]) if settings["oda"] else None
     archive_temp_dir = settings.get("archive_temp_dir")
     options.archive_temp_dir = Path(archive_temp_dir) if archive_temp_dir else None
@@ -499,6 +653,20 @@ def restore_options(options):
     if options.vlm:
         options.vlm_model = settings["vlm_model"]
         options.vlm_limit = settings["vlm_limit"]
+    options.llm_diacritic = "llm_model" in settings
+    if options.llm_diacritic:
+        options.llm_model = settings["llm_model"]
+        options.llm_limit = settings["llm_limit"]
+    options.font_agents = settings.get("font_agents", False)
+    if options.font_agents:
+        options.font_model = settings["font_model"]
+    options.file_describe = settings.get("file_describe", False)
+    if options.file_describe:
+        options.describe_model = settings["describe_model"]
+    options.semantic_review = settings.get("semantic_review", False)
+    if options.semantic_review:
+        options.semantic_model = settings["semantic_model"]
+    options.similar_files = settings.get("similar_files", False)
 
 
 def main(argv=None):
@@ -513,6 +681,9 @@ def main(argv=None):
     parser.add_argument("--retry-partial-zip", action="store_true")
     parser.add_argument("--verify-source", action="store_true", help="Check source SHA-256 before and after processing.")
     parser.add_argument("--proposed-labels", action="store_true")
+    parser.add_argument("--agents", nargs="+", choices=list(ROLES))
+    parser.add_argument("--agent-model", default=DEFAULT_MODEL)
+    parser.add_argument("--agent-limit", type=int, default=500)
     parser.add_argument("--oda-path", type=Path)
     parser.add_argument("--archive-temp-dir", type=Path)
     parser.add_argument("--cad-images-dir", type=Path)
@@ -529,7 +700,35 @@ def main(argv=None):
     parser.add_argument("--vlm", action="store_true")
     parser.add_argument("--vlm-model", default=DEFAULT_MODEL)
     parser.add_argument("--vlm-limit", type=int, default=30)
+    parser.add_argument("--llm-diacritic", action="store_true",
+                        help="Hai lượt LLM gán dấu và tìm chữ khuyết cho chữ OCR của ảnh qua Ollama local.")
+    parser.add_argument("--llm-model", default="qwen3.5:4b")
+    parser.add_argument("--llm-limit", type=int, default=0,
+                        help="Hạn mức lượt gọi Ollama mỗi lô (0 = không giới hạn).")
+    parser.add_argument("--font-agents", action="store_true",
+                        help="Hai agent font: dò chữ hỏng bảng mã cũ (VNI/TCVN3/SHX) "
+                             "và khôi phục về Unicode NFC sau mỗi lô.")
+    parser.add_argument("--font-model", default=DEFAULT_MODEL,
+                        help="Model Ollama cho phần bảng mã chưa dứt điểm (mặc định %(default)s).")
+    parser.add_argument("--file-describe", action="store_true",
+                        help="Agent mô tả file: ghi mô tả 'file này là gì' vào detail từng record, "
+                             "kèm lượt check bằng model.")
+    parser.add_argument("--describe-model", default=DEFAULT_MODEL,
+                        help="Model mô tả và kiểm chứng file (mặc định %(default)s).")
+    parser.add_argument("--semantic-review", action="store_true",
+                        help="Agent rà ngữ nghĩa: thẩm định các chunk OCR bị cờ "
+                             "(edge/conflict/vetoed-terms, manual review) và chỉ áp khi chắc chắn.")
+    parser.add_argument("--semantic-model", default=DEFAULT_MODEL,
+                        help="Model rà ngữ nghĩa (mặc định %(default)s).")
+    parser.add_argument("--similar-files", action="store_true",
+                        help="Tìm các file tương tự cùng folder (so khớp tất định tên "
+                             "và đuôi file, không dùng model) và ghi vào trường similar_files.")
     options = parser.parse_args(argv)
+    if options.agent_limit < 0:
+        parser.error("--agent-limit phải từ 0 trở lên")
+    if options.agents:
+        options.proposed_labels |= "labels" in options.agents
+        options.agents = dict(roles=options.agents, model=options.agent_model, limit=options.agent_limit)
     if options.retry_partial_zip:
         if not options.output or options.resume:
             parser.error("--retry-partial-zip cần --output của job đã hoàn tất.")
@@ -541,6 +740,8 @@ def main(argv=None):
             return 1
     if options.vlm_limit < 0:
         parser.error("--vlm-limit phải từ 0 trở lên. Dùng 0 để xử lý tất cả ảnh đủ điều kiện.")
+    if options.llm_limit < 0:
+        parser.error("--llm-limit phải từ 0 trở lên. Dùng 0 để không giới hạn lượt gọi.")
     if options.resume and not options.output:
         parser.error("--resume cần --output trỏ đến thư mục job hiện có.")
     if options.resume and not (options.raw_root or options.template or options.manifest or options.project):

@@ -24,14 +24,14 @@ class OllamaClient:
         with self.opener.open(request, timeout=timeout) as response:
             return json.load(response)
 
-    def check(self):
+    def check(self, *, vision=True):
         tags = self.request("/api/tags").get("models", [])
         tag = self.model if ":" in self.model else self.model + ":latest"
         entry = next((entry for entry in tags if entry.get("name") == tag), None)
         if not entry or entry.get("remote_model") or entry.get("remote_host") or not entry.get("size"):
             raise ValueError(f"Chưa có model local {tag}. Dùng ollama pull {tag}.")
         capabilities = self.request("/api/show", {"model": tag}).get("capabilities", [])
-        if "vision" not in capabilities:
+        if vision and "vision" not in capabilities:
             raise ValueError(f"Model {tag} không hỗ trợ ảnh.")
         return entry["digest"], "thinking" in capabilities
 

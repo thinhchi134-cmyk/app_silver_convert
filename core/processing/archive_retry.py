@@ -1,6 +1,7 @@
 """Track incomplete ZIP members and publish replacement Silver rows."""
 
 import json
+from core.processing.unicode_normalizer import normalize_record
 from pathlib import Path
 
 from core.processing.content_cleaner import split_chunks
@@ -100,7 +101,7 @@ def retry(output, base, raw, ocr, *, oda_path=None, archive_temp_dir=None):
         for number, chunk in enumerate(chunks, 1):
             chunk["chunk_no"] = number
         row.update(chunks=chunks, status=status, detail=detail, content_complete=complete)
-        replacements[identity(row)] = row
+        replacements[identity(row)] = normalize_record(row)
         print(f"{path}: {status}. {detail}", flush=True)
     write_rows(patch, replacements.values())
     save_report(output, base)

@@ -7,6 +7,7 @@ from difflib import SequenceMatcher
 from hashlib import sha256
 from io import BytesIO
 import json
+from core.processing.unicode_normalizer import normalize_record
 import os
 from pathlib import Path
 import re
@@ -208,7 +209,7 @@ def enrich(silver, raw, cache, model, limit, pause_file=None, resume_rows=None):
                         print(f"VLM bỏ qua {record.get('file_name')}: {error}", flush=True)
                     image_progress(total, counts)
                 try:
-                    dest.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    dest.write(json.dumps(normalize_record(record), ensure_ascii=False) + "\n")
                 except OSError as error:
                     emit_record("record_error", record, path=temp, stage="Ghi JSONL AI", detail=str(error))
                     raise

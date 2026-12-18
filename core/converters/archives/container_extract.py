@@ -1,10 +1,8 @@
 """Read legacy Office and archive members through temporary, private copies."""
 
-import csv
-import io
 from collections import Counter
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
 import stat
 import subprocess
@@ -136,89 +134,11 @@ def unpack_7z(archive, selected, root):
             writer.stream.close()
 
 # Trích xuất nội dung của một tệp thành viên đã giải nén.
-def _table_row_content(row):
-    """Render only populated table cells, without noisy empty-column markers."""
-    values = []
-    for cell in row:
-        if cell is None:
-            continue
-        value = str(cell).strip()
-        if value:
-            values.append(value)
-    return "; ".join(values)
-
-
-def read_zip_text(source, suffix):
-    chunks = []
-    with io.TextIOWrapper(source, encoding="utf-8-sig", errors="replace",
-                          newline="" if suffix in {".csv", ".tsv"} else None) as stream:
-        if suffix in {".csv", ".tsv"}:
-            sample = stream.read(8192)
-            stream.seek(0)
-            try:
-                dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
-            except csv.Error:
-                dialect = csv.excel_tab if suffix == ".tsv" else csv.excel
-            for row in csv.reader(stream, dialect):
-                content = _table_row_content(row)
-                if content:
-                    chunks.append({"content": content, "section_title": "Table data",
-                                   "page_number": None})
-        else:
-            while block := stream.read(64 * 1024):
-                chunks.append({"content": block, "section_title": "Extracted text",
-                               "page_number": None, "chunk_no": len(chunks) + 1})
-            if not any(item["content"].strip() for item in chunks):
-                chunks.clear()
-    return chunks, None, "", "SUCCESS" if chunks else "METADATA_ONLY", bool(chunks)
-
-
-def read_archive_member(path, ocr, extract, *, oda_path=None):
-    suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv", ".xlsx", ".xlsm"}:
-        def table_chunks(rows, section):
-            chunks = []
-            for row in rows:
-                content = _table_row_content(row)
-                if content:
-                    chunks.append({"content": content, "section_title": section,
-                                   "page_number": None})
-            return chunks
-
-        if suffix in {".csv", ".tsv"}:
-            with path.open(encoding="utf-8-sig", errors="replace", newline="") as source:
-                sample = source.read(8192)
-                source.seek(0)
-                try:
-                    dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
-                except csv.Error:
-                    dialect = csv.excel_tab if suffix == ".tsv" else csv.excel
-                chunks = table_chunks(csv.reader(source, dialect), "Table data")
-        else:
-            from openpyxl import load_workbook
-            workbook = load_workbook(path, read_only=True, data_only=True)
-            try:
-                chunks = [
-                    chunk for sheet in workbook.worksheets
-                    for chunk in table_chunks(sheet.values, f"Worksheet: {sheet.title}")
-                ]
-            finally:
-                workbook.close()
-        return chunks, None, "", "SUCCESS" if chunks else "METADATA_ONLY", bool(chunks)
-    if suffix in {".dwg", ".dxf", ".svg"}:
-        from core.converters.cad.oda_converter import dxf_extract, dwg_convert, find_oda, svg_extract
-        if suffix == ".svg":
-            _, text, _, status, detail = svg_extract(path, path.with_suffix(".png"), 1024)
-        else:
-            drawing = path
-            if suffix == ".dwg":
-                oda = find_oda(oda_path)
-                if not oda:
-                    return [], None, "ODA File Converter not found.", "UNSUPPORTED", False
-                drawing = path.with_suffix(".dxf")
-                dwg_convert(path, drawing, oda)
-            _, text = dxf_extract(drawing)
-            status, detail = "PARTIAL", "CAD text extracted from model space."
+def read_archive_member(path, ocr, extract, *, oda_path=None, archive_temp_dir=None, detected_extension=None):
+    suffix = detected_extension or path.suffix.lower()
+    if suffix == ".svg":
+        from core.converters.cad.oda_converter import svg_extract
+        _, text, _, status, detail = svg_extract(path, path.with_suffix(".png"), 1024)
         chunks = [{"content": text, "section_title": "Drawing text", "page_number": None}] if text else []
         return chunks, None, detail, status, bool(chunks) and status == "SUCCESS"
     if suffix == ".ai":
@@ -227,11 +147,15 @@ def read_archive_member(path, ocr, extract, *, oda_path=None):
         previews.mkdir()
         chunks, _, pages = ai_pdf(path, previews, 1024)
         return chunks, pages, "Read embedded PDF text (up to eight pages).", "PARTIAL", False
-    return extract(path, ocr)
+    return extract(path, ocr, oda_path=oda_path, archive_temp_dir=archive_temp_dir,
+                   detected_extension=detected_extension)
 
 # Trích xuất nội dung từ tệp nén, có kiểm soát độ sâu, số thành viên và dung lượng giải nén.
 def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, budget=None,
                     archive_temp_dir=None, extension=None, archive_progress=None, prefix=""):
+    from core.readers.file_type_detector import detect_extension, detect_from_header, NUMERIC_SUFFIX
+    from core.readers.auxiliary_readers import TEMP_EXTENSIONS
+    from core.processing.filename_normalizer import clean_filename
     extension = extension or path.suffix.lower()
     if depth >= MAX_DEPTH:
         return [], None, "Archive nesting limit reached.", "PARTIAL", False
@@ -261,23 +185,37 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
             entries.sort(key=lambda entry: known_files.get(
                 prefix + member_name(entry[0], archive_progress)) == "INCOMPLETE")
         selected = []
-        names = Counter(PurePosixPath(name.replace("\\", "/")) for name, _, _, _ in entries)
+        names = Counter(str(PurePosixPath(name.replace("\\", "/"))).casefold() for name, _, _, _ in entries)
+        groups = {}
+        context_only = set()
+        companions = {".log", ".edb", ".$et", ".dwg", ".pdf"}
+        pending_groups = set()
+        if extension == ".zip" and known_files is not None:
+            for name, _, _, _ in entries:
+                if known_files.get(prefix + member_name(name, archive_progress)) != "COMPLETE":
+                    path_in_zip = PurePosixPath(name.replace("\\", "/"))
+                    pending_groups.add((path_in_zip.parent, path_in_zip.stem.casefold()))
         for name, size, entry, regular in entries:
             key = name.replace("\\", "/")
             member_path = PurePosixPath(key)
-            suffix = member_path.suffix.lower()
+            suffix = Path(clean_filename(member_path.name)).suffix.lower()
             if (not regular or member_path.is_absolute() or ".." in member_path.parts
-                    or ":" in key or names[member_path] > 1):
+                    or ":" in key or names[str(member_path).casefold()] > 1
+                    or not member_path.name or member_path.name.endswith((" ", "."))
+                    or PureWindowsPath(member_path.name).is_reserved()):
                 errors.append(f"{name}: unsafe or duplicate member.")
                 continue
-            if suffix not in supported:
+            if suffix and suffix not in supported and not NUMERIC_SUFFIX.fullmatch(suffix):
                 errors.append(f"{name}: unsupported format.")
                 continue
             member_key = prefix + member_name(name, archive_progress)
             archive_key = member_key + "!/"
+            group = (member_path.parent, member_path.stem.casefold())
             if known_files is not None and known_files.get(member_key) == "COMPLETE":
                 processed += 1
-                continue
+                if group not in pending_groups or suffix not in companions:
+                    continue
+                context_only.add(name)
             if known_archives is not None and known_archives.get(archive_key):
                 processed += 1
                 continue
@@ -292,19 +230,27 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
             if not revisiting:
                 budget[0] -= size
                 budget[1] -= 1
-            selected.append((name, size, entry, root / f"member-{len(selected)}{suffix}"))
+            target = root / f"member-{len(selected)}{suffix}"
+            if extension == ".zip":
+                # Use generated directories, never paths supplied by the archive.
+                if suffix in {".ai", ".svg"}:
+                    group = (member_path, suffix)
+                folder = groups.setdefault(group, root / f"group-{len(groups)}")
+                target = folder / member_path.name
+            selected.append((name, size, entry, target))
+        if extension == ".zip":
+            selected.sort(key=lambda item: (str(item[3].parent), item[3].suffix.lower() not in companions))
         if extension == ".7z" and selected:
             unpack_7z(archive, selected, root)
-        for name, size, entry, target in selected:
+        for index, (name, size, entry, target) in enumerate(selected):
             saved_name = member_name(name, archive_progress)
+            detected = target.suffix.lower()
             try:
                 streamed = False
-                if extension == ".zip" and target.suffix in {".csv", ".tsv", ".txt", ".md", ".log", ".json", ".xml", ".html", ".htm", ".sql", ".py", ".yaml", ".yml"}:
-                    with archive.open(entry) as source:
-                        result = read_zip_text(source, target.suffix)
-                    streamed = True
-                elif extension != ".7z" and size > (free := shutil.disk_usage(root).free):
-                    if extension != ".zip" or target.suffix != ".zip":
+                if extension == ".zip":
+                    target.parent.mkdir(exist_ok=True)
+                if extension != ".7z" and size > (free := shutil.disk_usage(root).free):
+                    if extension != ".zip" or detected != ".zip":
                         raise OSError(f"Temporary file requires {size} bytes; {free} bytes available in {root.parent}")
                     with archive.open(entry) as source:
                         result = extract_archive(source, ocr, extract, supported, extension=".zip",
@@ -322,17 +268,28 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
                             destination.write(data)
                 if not streamed and target.stat().st_size != size:
                     raise ValueError("Member size differs from archive inventory")
-                if not streamed and target.suffix in ARCHIVES:
+                if name in context_only:
+                    continue
+                if not streamed:
+                    detected = detect_extension(target)
+                    if detected in TEMP_EXTENSIONS or detected == ".dat":
+                        signature = detect_from_header(target)
+                        if signature in ARCHIVES:
+                            detected = signature
+                    if detected not in supported:
+                        raise ValueError("Unsupported member format")
+                if not streamed and detected in ARCHIVES:
                     result = extract_archive(
-                        target, ocr, extract, supported,
+                        target, ocr, extract, supported, extension=detected,
                         oda_path=oda_path, depth=depth + 1, budget=budget,
                         archive_temp_dir=archive_temp_dir,
                         archive_progress=archive_progress, prefix=prefix + saved_name + "!/",
                     )
                 elif not streamed:
-                    result = read_archive_member(target, ocr, extract, oda_path=oda_path)
+                    result = read_archive_member(target, ocr, extract, oda_path=oda_path,
+                                                 archive_temp_dir=archive_temp_dir, detected_extension=detected)
                 items, _, detail, status, member_complete = result
-                if known_files is not None and target.suffix not in ARCHIVES:
+                if known_files is not None and target.suffix.lower() not in ARCHIVES:
                     known_files[prefix + saved_name] = "COMPLETE" if member_complete else "INCOMPLETE"
                 processed += 1
                 complete &= member_complete
@@ -342,14 +299,19 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
                     provenance = item.get("provenance", {})
                     member = provenance.get("archive_member")
                     chunks.append({**item, "provenance": {
+                        "member_extension": detected,
                         **provenance, "archive_member": f"{saved_name}!/{member}" if member else saved_name,
                     }})
             except Exception as exc:
-                if known_files is not None and target.suffix not in ARCHIVES:
+                if known_files is not None and target.suffix.lower() not in ARCHIVES and name not in context_only:
                     known_files[prefix + saved_name] = "INCOMPLETE"
                 errors.append(f"{name}: {type(exc).__name__}: {exc}")
             finally:
-                target.unlink(missing_ok=True)
+                if extension != ".zip":
+                    target.unlink(missing_ok=True)
+                elif index+1 == len(selected) or selected[index+1][3].parent != target.parent:
+                    if target.parent.exists():
+                        shutil.rmtree(target.parent)
     complete = complete and (bool(chunks) or processed > 0 and known_files is not None) and not errors
     if known_archives is not None:
         known_archives[prefix] = complete

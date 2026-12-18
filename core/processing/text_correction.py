@@ -7,6 +7,9 @@ import re
 import unicodedata
 from collections import Counter
 from pathlib import Path
+from functools import lru_cache
+from core.processing.correction_rules import suggestions, technical_match
+from core.processing.unicode_normalizer import nfc, normalize_record
 
 
 # UTF-8 decoded as a single-byte encoding often leaves these character pairs.
@@ -116,28 +119,8 @@ for _key, _value in list(_VNI_MAP.items()):
         _VNI_MAP[_key[0].upper() + _key[1].upper()] = _value.upper()
 _VNI_SEQUENCE = re.compile("|".join(map(re.escape, sorted(_VNI_MAP, key=len, reverse=True))))
 
-_BUILDING_TERMS = (
-    "B\u00ca T\u00d4NG", "C\u1ed0T TH\u00c9P", "M\u1eb6T B\u1eb0NG",
-    "M\u1eb6T \u0110\u1ee8NG", "M\u1eb6T C\u1eaeT", "K\u00cdCH TH\u01af\u1edaC",
-    "S\u1ed0 L\u01af\u1ee2NG", "KH\u1ed0I L\u01af\u1ee2NG", "CHI TI\u1ebeT",
-    "LAN CAN K\u00cdNH", "TH\u1ea0CH CAO", "K\u1ebeT C\u1ea4U",
-    "KI\u1ebeN TR\u00daC", "C\u00d4NG TR\u00ccNH", "M\u00d3NG C\u1eccC",
-    "PH\u00d2NG", "HI\u1ec6N TR\u1ea0NG", "TR\u1ea6N", "\u0110I\u1ec6N",
-    "CHI\u1ebeU S\u00c1NG", "C\u1ea2I T\u1ea0O", "NG\u1ee6", "GHI CH\u00da",
-    "V\u1ec6 SINH", "TH\u00c9P",
-    "\u0110\u01a0N V\u1eca", "\u0110\u1ecaA \u0110I\u1ec2M",
-    "T\u0128NH \u0110I\u1ec6N", "S\u01a0N T\u0128NH \u0110I\u1ec6N",
-    "\u0110\u1ee0 K\u00cdNH", "\u0110\u01a0N V\u1eca THI\u1ebeT K\u1ebe",
-    "B\u00caN TRONG", "B\u00caN NGO\u00c0I", "K\u00dd HI\u1ec6U",
-    "M\u00d4 T\u1ea2", "V\u1eca TR\u00cd", "T\u1ed4NG S\u1ed0 L\u01af\u1ee2NG",
-    "C\u1eecA \u0110I", "C\u00c1NH M\u1ede", "C\u00c1NH TR\u01af\u1ee2T",
-    "V\u00c1CH K\u00cdNH", "C\u1ed0 \u0110\u1ecaNH", "K\u00cdNH D\u00c0Y",
-    "K\u00cdNH M\u1edd", "H\u1ec6 TH\u1ed0NG", "THANH TR\u01af\u1ee2T",
-    "TREO T\u01af\u1edcNG", "G\u1eaeN K\u00cdNH", "XEN K\u1ebc", "G\u1ed6",
-    "G\u00d5 \u0110\u1ece", "S\u01a0N N\u01af\u1edaC NGO\u00c0I",
-    "M\u00c0U TR\u1eaeNG", "GI\u1ea2 \u0110\u00c1", "\u1ed0P \u0110\u00c1 M\u1eaaU",
-)
-
+_DICTIONARY = json.loads(Path(__file__).with_name('correction_dictionary.json').read_text(encoding='utf8'))
+_BUILDING_TERMS = tuple(_DICTIONARY['terms'])
 _VNI_CAD_TERMS = tuple(dict.fromkeys((
     *_BUILDING_TERMS,
     "B\u00caN TRONG", "B\u00caN NGO\u00c0I", "T\u1ea6NG", "B\u1ed8",
@@ -258,7 +241,7 @@ def repair_rules(text: str, *, repair_encoding: bool = True) -> tuple[str, list[
     applied: list[str] = []
     if rounds:
         applied.append(f"UTF-8 mojibake recovery ({rounds} round(s))")
-    normalized = unicodedata.normalize("NFC", repaired)
+    normalized = nfc(repaired)
     if normalized != repaired:
         repaired = normalized
         applied.append("Unicode NFC normalization")
@@ -306,7 +289,8 @@ def _has_legacy_cad_glyphs(text: str) -> bool:
         sum(char in _LEGACY_CAD_GLYPHS for char in word)
         for word in suspicious_words
     )
-    return len(suspicious_words) >= 2 or marker_count >= 3
+    return len(suspicious_words) >= 2 or marker_count >= 3 or any(
+        _legacy_term(word) != word for word in re.findall(r"\b[^\W\d_]+\b", searchable))
 
 
 def _suspicious_legacy_cad_words(text: str) -> list[str]:
@@ -425,20 +409,8 @@ def _candidate_score(metrics: dict) -> int:
     )
 
 
-_KNOWN_DAMAGE = {
-    "TRAÀN THAÏCH CAO": "TRẦN THẠCH CAO", "MAËT BAÈNG": "MẶT BẰNG",
-    "PHOØNG KHAÙCH": "PHÒNG KHÁCH", "ÑIEÄN CHIEÁU SAÙNG": "ĐIỆN CHIẾU SÁNG",
-    "THOÁNG KEÂ": "THỐNG KÊ", "THEÙP COÄT": "THÉP CỘT",
-    "THUYEÁT MINH": "THUYẾT MINH", "THIEÁT KEÁ": "THIẾT KẾ",
-    "CÔ SÔÛ": "CƠ SỞ", "COÂNG TRÌNH": "CÔNG TRÌNH",
-    "SAÂN VAÄN ÑOÄNG": "SÂN VẬN ĐỘNG", "BiӇu ÿӗ tѭѫng tác": "Biểu đồ tương tác",
-    "PHAÀN": "PHẦN", "TÍNH TOAÙN": "TÍNH TOÁN", "KHAÙN ÑAØI": "KHÁN ĐÀI",
-    "TAÛI TROÏNG": "TẢI TRỌNG", "GIOÙ": "GIÓ", "KHAÛO SAÙT": "KHẢO SÁT",
-    "TROÏNG TAÂM": "TRỌNG TÂM", "MOÙNG BAÊNG": "MÓNG BĂNG",
-    "LÖÏC VEÀ": "LỰC VỀ", "Ñoä saâu": "Độ sâu", "Heä soá": "Hệ số",
-    "Goùc ma saùt ñaát": "Góc ma sát đất", "Ma saùt beân coïc": "Ma sát bên cọc",
-    "Söùc choáng": "Sức chống", "coïc ñoùng": "cọc đóng", "coïc oáng": "cọc ống",
-}
+_KNOWN_DAMAGE = _DICTIONARY['verified_exceptions']
+_TERM_WORDS = frozenset(word for phrase in _BUILDING_TERMS for word in phrase.split())
 _DAMAGED_PHRASE = re.compile(
     r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(_KNOWN_DAMAGE, key=len, reverse=True))) + r")(?!\w)"
 )
@@ -458,12 +430,20 @@ def _safe_change(raw, corrected, cad):
         raw = _cad_symbols(raw)
     raw = unicodedata.normalize("NFC", raw)
     corrected = unicodedata.normalize("NFC", corrected)
-    return (_LOCKED.findall(raw) == _LOCKED.findall(corrected)
+    if "×" in raw and raw.count("×") != corrected.count("×"):
+        # TCVN3 uses the multiplication glyph for ì. Require the exact decoded word.
+        def decode_operator(match):
+            word = match[0].translate(_TCVN3_MAP)
+            return word if word.upper() in _TERM_WORDS and word in corrected else match[0]
+        raw = re.sub(r"\b[^\W\d_]+×[^\W\d_]+\b", decode_operator, raw)
+    return (technical_match(raw, corrected) and _LOCKED.findall(raw) == _LOCKED.findall(corrected)
             and _text_invariants_match(raw, corrected))
 
 
 def _context_repair(text, stage):
     if stage == "ocr":
+        from core.ocr.phrase_review import complete
+        text = complete(text)
         text = re.sub(r"\bCa đi(?=\s+\d+(?:\s*-\s*\d+)?\s+cánh\b)", "Cửa đi", text)
         text = re.sub(r"\bCông trinh(?=\s*:)", "Công trình", text)
         text = re.sub(r"\bMÔ TÁ(?=\s*-\s*Description\b)", "MÔ TẢ", text)
@@ -485,7 +465,208 @@ def _repair_fragments(text):
     return "".join(pieces)
 
 
+def _legacy_term(word, *, contextual=False):
+    mapped = _VNI_SEQUENCE.sub(lambda m: _VNI_MAP[m[0]], word)
+    return mapped if mapped.upper() in (_TERM_WORDS if contextual else _BUILDING_TERMS) else word
+
+
+_LEGACY_TOKEN = re.compile(r"(?<![\w./@-])[a-zA-ZÀ-ỹµ¸¶·¹®§«»×]+(?![\w/@-])")
+_TCVN_SIGNAL = re.compile(r"[µ¸¶·¹®§«»]|[a-zA-Z]×[a-zA-Z]|[A-Z]Æ[A-Z]")
+
+
+def _recover_terms(value, verified):
+    """Require a complete dictionary phrase for unmarked legacy encodings."""
+    if not (_TCVN_SIGNAL.search(value) or _VNI_SEQUENCE.search(value)):
+        return value
+    tokens = list(_LEGACY_TOKEN.finditer(value))
+    edits = []
+    for i, token in enumerate(tokens):
+        if edits and token.start() < edits[-1][1]:
+            continue
+        for j in range(min(i+4, len(tokens)), i, -1):
+            group = tokens[i:j]
+            if any(not re.fullmatch(r"[ \t]+", value[a.end():b.start()]) for a, b in zip(group, group[1:])):
+                continue
+            phrase = value[token.start():group[-1].end()]
+            if len(phrase) > 90:
+                continue
+            candidates = set()
+            if verified != "tcvn3" and _VNI_SEQUENCE.search(phrase):
+                candidates.add(_VNI_SEQUENCE.sub(lambda m: _VNI_MAP[m[0]], phrase))
+            if verified != "vni" and _TCVN_SIGNAL.search(phrase):
+                decoded = phrase.translate(_TCVN3_MAP)
+                candidates.add(decoded.upper() if phrase.isupper() else decoded)
+            matches = [s for s in candidates if s != phrase and " ".join(s.upper().split()) in _BUILDING_TERMS]
+            if len(matches) == 1:
+                edits.append((token.start(), group[-1].end(), matches[0]))
+                break
+    for start, end, replacement in reversed(edits):
+        value = value[:start] + replacement + value[end:]
+    return value
+
+
+_CAD_WORD = re.compile(r"[^\W\d_]+")
+_CAD_SHX = re.compile(r"(?<![\w/])(?:[A-Z]|/[DMFSRJXdmfsrjx{}])+?(?![\w/])")
+_CAD_TONES = dict(F="\u0300", S="\u0301", R="\u0309", X="\u0303", J="\u0323")
+_CAD_SHAPES = {"A": "Â", "E": "Ê", "O": "Ô"}
+_CAD_SPECIAL = {"D": "Đ", "}": "Ư", "{": "Ơ"}
+_CAD_MARK = re.compile(r"[ÑñÖöØøÙùÛûÏïËëÄäÅåÆæ]|[AaEe][ÀÁÂÃÈÉÊàáâãèéê]|[Oo][Ââ]|[ｦ-ﾟ｡-･]")
+
+
+def _shx_token(match):
+    token = match[0]
+    if "/" not in token:
+        return token
+    result = []
+    for part in re.findall(r"/.|.", token):
+        if not part.startswith("/"):
+            result.append(part)
+            continue
+        code = part[1].upper()
+        if code in _CAD_SPECIAL:
+            result.append(_CAD_SPECIAL[code])
+        elif code == "M" and result and result[-1] in _CAD_SHAPES:
+            result[-1] = _CAD_SHAPES[result[-1]]
+        elif code in _CAD_TONES and result and result[-1] in "AEIOUYÂÊÔƠƯ":
+            result[-1] = nfc(result[-1] + _CAD_TONES[code])
+        else:
+            return token
+    value = "".join(result)
+    # Some schedule fonts attach the tone to the first glyph of ƯƠ.
+    value = re.sub(r"([ỪỨỬỮỰ])Ơ", lambda m: "Ư" + "ỜỚỞỠỢ"["ỪỨỬỮỰ".index(m[1])], value)
+    return value if len(value) > 1 and not value.isascii() else token
+
+
+@lru_cache(maxsize=16384)
+def _cad_word(word):
+    if word.isascii() or len(word) > 64:
+        return word
+    # OA and OE plus a tone can be valid Unicode (HOÀNG, THOÁT).
+    if word.upper() in {"OÁNG", "SOÁ", "NOÁI", "COÁT", "OÁP", "DOÁC", "MOÁI", "TOÁI",
+                        "BOÁ", "BOÀN", "UOÁN", "MOÁC", "COÁ", "GOÁI", "KHOÁI", "BUOÀNG",
+                        "LOÁI", "LOÃ", "GOÃ", "CHOÃ", "MOÃI", "TROÀNG", "VOÀNG"}:
+        return _VNI_SEQUENCE.sub(lambda m: _VNI_MAP[m[0]], word)
+    if re.search(r"[Oo][ÀÁàá]", word) and not _CAD_MARK.search(word):
+        return word
+    if word.casefold() in {"vò", "sôn"}:
+        return word
+    if not _CAD_MARK.search(word) and not re.search(r"[aeiouyAEIOUY][ÕõÜü]", word):
+        return word
+    mapped = _VNI_SEQUENCE.sub(lambda m: _VNI_MAP[m[0]], word)
+    if mapped == word or len(mapped) < 2 and word.upper() not in {"ÔÛ", "OÂ", "ÔÙ"}:
+        return word
+    return mapped
+
+
+def _cad_recover(text, title):
+    # A slash denotes a modifier only in the legacy schedule alphabet.
+    shx = "vn_vni" in title.lower() or text.count("/M/") >= 2
+    vni = bool(re.search(r"vni|font=V(?:HELV|AVO|ARIAL)", title, re.I))
+    tcvn = bool(re.search(r"font=(?:VHARIAL|Cicarlnh|\.VN)", title, re.I)) or bool(
+        re.search(r"[a-z]Æ[a-z]|[a-z]»[a-z]", text) and re.search(r"®[a-zµ-ÿ]", text))
+    def convert(line):
+        if re.search(r"(?:https?://|\\\\|[A-Za-z]:\\|^\s*=|\b[A-Za-z]\s*=\s*.*[+*/])", line):
+            return line
+        if tcvn and re.search(r"[®µ¸¶·¹»\xad]|[a-z][ÆÕÊäãÇÞÐ][a-z]", line):
+            def translate_word(match):
+                word = match[0]
+                decoded = word.translate(_TCVN3_MAP)
+                if any(c.islower() for c in word) and decoded.isalpha():
+                    return decoded
+                return word
+            candidate = re.sub(r"(?<!\w)[A-Za-z\x80-\xff]+(?!\w)", translate_word, line)
+            if candidate != line and _safe_change(line, candidate, False):
+                return candidate
+        if re.search(r"[\x80-\xff]{8,}", line):
+            # Avoid interpreting Chinese CAD byte strings as Vietnamese accents.
+            def gb_text(m):
+                try:
+                    value = m[0].encode("latin1").decode("gb2312")
+                except UnicodeError:
+                    return m[0]
+                return value if re.fullmatch(r"[\u4e00-\u9fff]{4,}", value) else m[0]
+            line = re.sub(r"[\x80-\xff]{8,}", gb_text, line)
+            if re.search(r"[\x80-\xff]{8,}", line):
+                return line
+        if shx and "/" in line:
+            line = _CAD_SHX.sub(_shx_token, line)
+        if _HALFWIDTH.search(line):
+            try:
+                restored = _HALFWIDTH.sub(lambda m: m[0].encode("cp932").decode("latin1"), line)
+                if len(_VNI_SEQUENCE.findall(restored)) >= (1 if shx else 2) and re.search(r"[A-Za-z]", restored):
+                    line = restored
+            except UnicodeError:
+                pass
+        legacy = vni or bool(_CAD_MARK.search(line))
+        def replace(match):
+            word = match[0]
+            if (match.start() and line[match.start()-1].isdigit()) or (
+                    match.end() < len(line) and line[match.end()].isdigit()):
+                return word
+            if legacy:
+                if re.fullmatch(r"(?:CH|T|TH|G|Đ|D|K|V|H|M|B)Æ(?:NH|M|U)?", word):
+                    return word.replace("Æ", "Ỉ")
+                if word == "ÑÔN":
+                    return "ĐƠN"
+            value = _cad_word(word)
+            return value.replace("ƯÔ", "ƯƠ").replace("ưô", "ươ") if value != word else word
+        mapped = _CAD_WORD.sub(replace, line)
+        mapped = re.sub(r"\bĐÔN V[ÒỊ]\b", "ĐƠN VỊ", mapped)
+        mapped = re.sub(r"\bĐƠN VÒ\b", "ĐƠN VỊ", mapped)
+        mapped = re.sub(r"\bHOÀ SÔ\b", "HỒ SƠ", mapped)
+        mapped = re.sub(r"\bSÔN TÓNH\b", "SƠN TĨNH", mapped)
+        mapped = re.sub(r"\bTAY VÒN\b", "TAY VỊN", mapped)
+        mapped = re.sub(r"\bVÒ(?= TRÍ\b)", "VỊ", mapped)
+        mapped = re.sub(r"\bHOÀ(?= (?:NƯỚC|BƠI|SƠ)\b)", "HỒ", mapped)
+        mapped = re.sub(r"\bCHOÁNG(?= (?:THẤM|CHÁY|SÉT|MỐI)\b)", "CHỐNG", mapped)
+        if _safe_change(line, mapped, False):
+            return mapped
+        # A separator can attach a word to a protected number (443,TÔØ or T3->TAÀNG).
+        # Validate each run independently, keeping separators and decimal commas intact.
+        runs = re.split(r"(->|(?<=\w),(?=[^\W\d_])|:(?=\d)|(?<!\S)[^\W\d_]+[<>]?=\S+)", line)
+        if len(runs) > 1:
+            return "".join(convert(part) if i % 2 == 0 else part for i, part in enumerate(runs))
+        return line
+    return "\n".join(convert(line) for line in text.split("\n"))
+
+
 def _source_repair(text: str, provenance: dict) -> tuple[str, list[str], dict]:
+    local = _repair_fragments(text)
+    rules = ["known_damaged_phrases"] if local != text else []
+    verified = str(provenance.get("verified_encoding", "")).casefold()
+
+    def recover(match):
+        word = match[0]
+        if _MOJIBAKE.search(word):
+            word = repair_mojibake(word)[0]
+        if not word.isalpha() or verified not in {"", "vni"}:
+            return word
+        if verified == "vni" and _VNI_SEQUENCE.search(word) and word.casefold() not in {"vò", "sôn"}:
+            return _VNI_SEQUENCE.sub(lambda m: _VNI_MAP[m[0]], word)
+        return _legacy_term(word, contextual=bool(rules))
+
+    if not provenance.get("verified_glyph_map"):
+        # Keep identifiers, paths and formulas opaque while repairing mixed runs.
+        def repair_gap(value):
+            return re.sub(r"[\w\u0080-\u00ff]+", recover, _recover_terms(value, verified))
+        parts, offset = [], 0
+        for token in _LOCKED.finditer(local):
+            parts.extend((repair_gap(local[offset:token.start()]), token[0]))
+            offset = token.end()
+        parts.append(repair_gap(local[offset:]))
+        repaired = "".join(parts)
+        if repaired != local and _safe_change(local, repaired, False):
+            rules.append("verified_vni_mapping" if verified == "vni" else "mixed_encoding_recovery")
+            local = repaired
+    result, extra, diagnostics = _encoding_candidates(local, provenance)
+    if rules:
+        diagnostics.update(accepted=True, selected_candidate="+".join(rules + extra))
+        if "verified_vni_mapping" in rules:
+            diagnostics.update(mapping_applied=True, inferred_encoding="vni", confidence=.99)
+    return result, rules + extra, diagnostics
+
+
+def _encoding_candidates(text, provenance):
     """Score independent encoding candidates; preserve raw when evidence is weak."""
     diagnostics = {
         "verified_encoding": provenance.get("verified_encoding"),
@@ -500,10 +681,6 @@ def _source_repair(text: str, provenance: dict) -> tuple[str, list[str], dict]:
         "confidence": 0.0,
     }
 
-    local = _repair_fragments(text)
-    if local != text and _text_invariants_match(text, local):
-        diagnostics.update(selected_candidate="known_damaged_phrases", accepted=True)
-        return local, ["known_damaged_phrases"], diagnostics
     # Generate independent UTF-8 recovery depths. Later selection compares
     # candidates instead of blindly applying repeated decoding passes.
     layers = [(text, 0)]
@@ -637,45 +814,8 @@ def _source_repair(text: str, provenance: dict) -> tuple[str, list[str], dict]:
     return text, [], diagnostics
 
 
-def _edit_distance(first: str, second: str) -> int:
-    previous = list(range(len(second) + 1))
-    for row_no, char in enumerate(first, 1):
-        row = [row_no]
-        for col_no, other in enumerate(second, 1):
-            row.append(min(
-                previous[col_no] + 1,
-                row[col_no - 1] + 1,
-                previous[col_no - 1] + (char != other),
-            ))
-        previous = row
-    return previous[-1]
-
-
 def _dictionary_suggestions(text: str) -> list[dict]:
-    """Record close construction-term candidates for OCR review; do not auto-edit."""
-    suggestions: list[dict] = []
-    for match in re.finditer(r"\b(?:RAY NHM TRN|LUÓI NHA XÉP)\b", text):
-        candidate = {"RAY NHM TRN": "RAY NHÔM TRÊN", "LUÓI NHA XÉP": "LƯỚI NHỰA XẾP"}[match[0]]
-        suggestions.append({"raw": match[0], "candidate": candidate,
-                            "distance": _edit_distance(match[0], candidate),
-                            "start": match.start(), "end": match.end(), "review_only": True})
-    for match in re.finditer(r"[^\W\d_]+(?: [^\W\d_]+){1,2}", text):
-        original = match.group(0)
-        normalized = original.upper()
-        if normalized in _BUILDING_TERMS:
-            continue
-        candidates = [
-            term for term in _BUILDING_TERMS
-            if term.count(" ") == normalized.count(" ")
-            and abs(len(term) - len(normalized)) <= 1
-            and _edit_distance(normalized, term) == 1
-        ]
-        if len(candidates) == 1:
-            suggestions.append({
-                "raw": original, "candidate": candidates[0], "distance": 1,
-                "start": match.start(), "end": match.end(),
-            })
-    return suggestions
+    return list(suggestions(text, _BUILDING_TERMS))
 
 
 def _suspicious_regions(text: str) -> list[tuple[int, int]]:
@@ -687,6 +827,10 @@ def _strip_debug_provenance(chunk: dict, *, review_state: str = "reviewed") -> N
     provenance = chunk.get("provenance")
     if not isinstance(provenance, dict):
         return
+    if provenance.get("stage") == "ocr":
+        # The diagnostic record has already been written. Only routing needs the stage.
+        chunk["provenance"] = {k: provenance[k] for k in ("stage", "archive_member", "member_extension") if k in provenance}
+        return
     for key in (
         "confidence", "bbox", "coordinate_space", "model",
         "pdf_font_info", "pdf_text_issues", "pdf_text_method",
@@ -694,8 +838,6 @@ def _strip_debug_provenance(chunk: dict, *, review_state: str = "reviewed") -> N
         "verified_encoding", "verified_glyph_map", "cad_text_styles", "cad_font",
     ):
         provenance.pop(key, None)
-    if provenance.get("stage") == "ocr":
-        provenance["text_review"] = review_state
 
 
 def _proofread(client, text: str, suggestions: list[dict] | None = None) -> tuple[str, float, str]:
@@ -762,10 +904,16 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
         raise ValueError("Debug JSON path must not overwrite the Silver input or output")
     temp_path = target.with_suffix(target.suffix + ".correcting.tmp")
     debug_temp_path = debug_path.with_suffix(debug_path.suffix + ".correcting.tmp")
+    unknown_path = target.with_name("unknown_fonts.jsonl" if output_path is None
+                                    else target.stem + ".unknown_fonts.jsonl")
+    if unknown_path.resolve() in {silver.resolve(), target.resolve()}:
+        raise ValueError("Font report must not overwrite Silver data")
+    unknown_temp = unknown_path.with_suffix(".jsonl.correcting.tmp")
+    unknown_count = 0
     client = None
     calls = changed = rejected = flagged = llm_errors = 0
     input_tokens = output_tokens = 0
-    total_chunks = eligible_chunks = unresolved = rule_changed = 0
+    total_chunks = eligible_chunks = unresolved = rule_changed = nfc_changed = 0
     issue_counts: Counter[str] = Counter()
     debug_record_count = 0
 
@@ -778,6 +926,7 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
 
     review_fonts = Counter()
     with silver.open(encoding="utf-8-sig") as source, \
+            unknown_temp.open("w", encoding="utf-8", newline="\n") as unknown, \
             temp_path.open("w", encoding="utf-8", newline="\n") as output, \
             debug_temp_path.open("w", encoding="utf-8", newline="\n") as debug:
         debug_header = {
@@ -790,15 +939,19 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
             if not line.strip():
                 continue
             record = json.loads(line)
-            extension = Path(record.get("file_name") or "").suffix.casefold()
+            outer_extension = Path(record.get("file_name") or "").suffix.casefold()
             for chunk in record.get("chunks") or []:
                 total_chunks += 1
                 raw = chunk.get("content")
                 if not isinstance(raw, str):
                     continue
+                nfc_changed += nfc(raw) != raw
                 provenance = chunk.get("provenance") or {}
                 if not isinstance(provenance, dict):
                     provenance = {}
+                extension = outer_extension
+                if outer_extension in {".zip", ".7z", ".rar"} and provenance.get("archive_member"):
+                    extension = provenance.get("member_extension") or Path(provenance["archive_member"]).suffix.casefold()
                 if provenance.get("stage") == "cad_proxy_inventory":
                     continue
                 eligible = (
@@ -810,26 +963,45 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                         ".json", ".md", ".log",
                         ".zip", ".rar", ".7z", ".tmp",
                     }
-                    or (provenance.get("stage") == "ocr"
-                        and provenance.get("coordinate_space") == "image_pixels")
+                    or provenance.get("stage") == "ocr"
+                    or provenance.get("stage") == "emf_text"
+                    or provenance.get("verified_encoding")
+                    or provenance.get("verified_glyph_map")
+                    or provenance.get("pdf_text_issues")
+                    or provenance.get("cad_font")
+                    or nfc(raw) != raw
+                    or _MOJIBAKE.search(raw)
+                    or _TCVN_SIGNAL.search(raw)
+                    or _VNI_SEQUENCE.search(raw)
+                    or _DAMAGED_PHRASE.search(raw)
+                    or _has_legacy_cad_glyphs(raw)
+                    or "\ufffd" in raw
                 )
                 if not eligible:
                     continue
                 eligible_chunks += 1
                 stage = provenance.get("stage")
                 is_cad = stage == "cad_dxf" or (stage == "auto-convert" and extension in {".dwg", ".dxf"}) or bool(provenance.get("cad_font"))
-                source_text, source_rules, encoding_analysis = _source_repair(raw, provenance)
+                baseline = nfc(raw)
+                if is_cad:
+                    baseline = re.sub(r"%%[uUoOkK]", "", baseline)
+                if is_cad and not provenance.get("verified_glyph_map") and provenance.get("verified_encoding") != "tcvn3":
+                    baseline = _cad_recover(baseline, (chunk.get("section_title") or "") + " " +
+                                            str((provenance.get("cad_font") or {}).get("font", "")))
+                source_text, source_rules, encoding_analysis = _source_repair(baseline, provenance)
+                if baseline != nfc(raw):
+                    source_rules.insert(0, "cad_legacy_runs")
+                if nfc(raw) != raw:
+                    source_rules.insert(0, "Unicode NFC normalization")
                 contextual = _context_repair(source_text, stage)
                 if contextual != source_text and _safe_change(raw, contextual, is_cad):
                     source_text = contextual
                     source_rules.append("contextual_phrase")
-                exact = "known_damaged_phrases" in source_rules
-                if extension in {".zip", ".rar", ".7z", ".tmp"} and not exact:
-                    source_text, source_rules = raw, []
+                exact = raw in _KNOWN_DAMAGE and source_text == _KNOWN_DAMAGE[raw]
                 issues = _issue_codes(raw)
                 if "contextual_phrase" in source_rules:
                     issues.append("contextual_phrase")
-                if exact:
+                if "known_damaged_phrases" in source_rules:
                     issues.append("known_damaged_phrases")
                 fonts = set()
                 cad = provenance.get("cad_font") or {}
@@ -861,7 +1033,7 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                 # Encoding selection has already happened above; a second
                 # UTF-8 recovery here could damage the selected VNI result.
                 rule_text, rules = repair_rules(source_text, repair_encoding=False)
-                if exact or extension in {".zip", ".rar", ".7z", ".tmp"}:
+                if exact or not is_cad:
                     rule_text, rules = source_text, []
                     if is_cad and _CAD_ESCAPE.search(source_text):
                         rule_text = _cad_symbols(source_text)
@@ -963,8 +1135,8 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                 final_issues = _issue_codes(corrected)
                 critical_remaining = blocked_issues.intersection(final_issues)
                 if corrected != raw and (
-                    not _safe_change(raw, corrected, is_cad)
-                    or (critical_remaining and not exact)
+                    not _safe_change(baseline, corrected, is_cad)
+                    or critical_remaining
                     or (fonts and not exact and "inferred_vni_mapping" in rules
                         and len(encoding_analysis.get("vni_phrase_hits_after", [])) < 2)
                     or (not exact and any(term in raw and corrected.count(term) < raw.count(term)
@@ -972,14 +1144,34 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                 ):
                     # Never publish a partial font/encoding repair as clean
                     # Silver text. Keep the attempted result in debug only.
-                    corrected = raw
-                    final_issues = _issue_codes(raw)
+                    corrected = baseline
+                    final_issues = _issue_codes(corrected)
                     confidence = 0.0
-                    decision = "raw_retained_unresolved_encoding"
-                if dictionary_suggestions and corrected == raw:
+                    decision = "partial_cad_recovery" if baseline != nfc(raw) else "raw_retained_unresolved_encoding"
+                if dictionary_suggestions and (corrected == raw or _dictionary_suggestions(corrected)):
                     final_issues.append("construction_term_suggestion")
+                for issue in issues:
+                    if (issue == "font_review" or (issue == "possible_legacy_font" and
+                            "legacy_font_without_to_unicode" in (provenance.get("pdf_text_issues") or []))
+                            or issue in (provenance.get("pdf_text_issues") or [])):
+                        if issue not in final_issues and (corrected == raw or not encoding_analysis.get("mapping_applied")):
+                            final_issues.append(issue)
                 unresolved += bool(final_issues)
+                font_issues = set(final_issues).intersection({
+                    "font_review", "possible_legacy_font", "possible_font_mapping",
+                    "possible_pdf_glyph_mapping", "replacement_character", "missing_unicode_map",
+                    "control_characters", "mojibake",
+                })
+                if font_issues:
+                    unknown_count += 1
+                    print(json.dumps(dict(file_path=record.get("file_path"),
+                                          file_name=record.get("file_name"),
+                                          member=provenance.get("archive_member"),
+                                          page=chunk.get("page_number"), chunk_no=chunk.get("chunk_no"),
+                                          fonts=sorted(fonts), issues=sorted(font_issues)),
+                                     ensure_ascii=False), file=unknown)
 
+                corrected = nfc(corrected)
                 write_debug_record(debug, {
                     "line": line_no,
                     "document_id": record.get("document_id"),
@@ -1008,7 +1200,7 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                 _strip_debug_provenance(
                     chunk, review_state="corrected" if corrected != raw else "raw_retained"
                 )
-            output.write(json.dumps(record, ensure_ascii=False) + "\n")
+            output.write(json.dumps(normalize_record(record), ensure_ascii=False) + "\n")
 
         summary = {
             "flagged": flagged,
@@ -1019,6 +1211,8 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "total_chunks": total_chunks,
+            "nfc_changed": nfc_changed,
+            "font_review_chunks": unknown_count,
             "eligible_chunks": eligible_chunks,
             "unresolved": unresolved,
             "rule_changed": rule_changed,
@@ -1029,6 +1223,7 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
 
     temp_path.replace(target)
     debug_temp_path.replace(debug_path)
+    unknown_temp.replace(unknown_path)
     if client is not None:
         try:
             client.unload()

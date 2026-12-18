@@ -102,10 +102,15 @@ def export(root, manifest, selected_group=None):
     ready = root / "upload_ready"
     if ready.exists():
         raise FileExistsError(ready)
+    skipped = set()
+    skipped_report = root / "skipped_batches.json"
+    if skipped_report.is_file():
+        skipped = set(json.loads(skipped_report.read_text(encoding="utf-8")).get("batch_ids", []))
     selected = [batch for batch in manifest["batches"]
-                if not selected_group or batch["processing_group"].casefold() == selected_group.casefold()]
+                if batch["batch_id"] not in skipped
+                and (not selected_group or batch["processing_group"].casefold() == selected_group.casefold())]
     expected = {identity(record) for batch in selected for record in batch["records"]}
-    if not expected or len(expected) != sum(batch["record_count"] for batch in selected):
+    if (selected and not expected) or len(expected) != sum(batch["record_count"] for batch in selected):
         raise ValueError("Missing or duplicate document versions in manifest.")
     seen = set()
     counts = Counter()

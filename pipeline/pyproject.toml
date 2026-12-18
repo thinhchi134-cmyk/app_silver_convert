@@ -43,3 +43,6 @@ packages = [
     "core.converters.svg", "core.converters.revit", "core.export", "core.processing",
 ]
 package-dir = {core = "../core"}
+
+[tool.setuptools.package-data]
+"core.processing" = ["correction_dictionary.json"]

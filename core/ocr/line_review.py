@@ -14,7 +14,7 @@ def plain(text):
 
 def suspicious(text):
     words = re.findall(r"[^\W\d_]+", text.upper())
-    return any(w in {"NHM", "TRN", "DƯÓI", "LUÓI", "CUÓN"} or
+    return bool(re.search(r"\b(?:LUI NHA|DY KO)\b", text.upper())) or any(w in {"NHM", "TRN", "DƯÓI", "LUÓI", "CUÓN"} or
                sum(c in "\u0300\u0301\u0303\u0309\u0323" for c in unicodedata.normalize("NFD", w)) > 1
                for w in words)
 
@@ -31,18 +31,38 @@ def review_lines(tile, readings, tesseract):
         x, y, right, bottom = reading.box
         height = bottom - y
         text = reading.text.strip()
+        if (attempts < 6 and 0 <= x < right <= tile.width and 0 <= y < bottom <= tile.height
+                and 1.5 * (right-x) < height <= 240 and re.fullmatch(r"0{2,4}T", text)):
+            # Only repair a reversed mixed glyph string, never a numeric dimension.
+            attempts += 1
+            upright = tile.crop(reading.box).convert("L").transpose(Image.Transpose.ROTATE_270)
+            expected = "1" + text[:-1]
+            scores = []
+            for scale in (3, 4):
+                large = upright.resize((upright.width * scale, upright.height * scale))
+                try:
+                    result = list(tesseract.read(large, psm=7, languages="vie", minimum=0))
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    break
+                if len(result) == 1 and result[0].text == expected and .93 <= result[0].confidence <= 1:
+                    scores.append(result[0].confidence)
+            if len(scores) == 2:
+                replacements[index] = (Reading(expected, min(scores), reading.box), "vie")
+            continue
         if (not 0 <= x < right <= tile.width or not 0 <= y < bottom <= tile.height
                 or height > 48 or right - x < 2 * height or right - x > 1000
-                or not 0.6 <= reading.confidence <= 1 or len(plain(text)) < 5
+                or not 0.6 <= reading.confidence <= 1 or len(plain(text)) < 4
                 or re.search(r"[\d=+/%Ø]", text) or not suspicious(text)):
             continue
         if attempts >= 6:
             break
         attempts += 1
-        for scale, lang, inset in ((3, "vie", 0), (4, "vie", 2), (4, tesseract.languages, 0)):
+        votes = set()
+        for scale, lang, inset in ((3, "vie", 0), (4, "vie", 2), (3, "vie", 1), (4, tesseract.languages, 0)):
             if inset and height < 14:
                 continue
-            crop = tile.crop((x + inset, y + inset, right, bottom)).convert("L")
+            trim = inset if inset == 1 else 0
+            crop = tile.crop((x + inset, y + inset, right-trim, bottom-trim)).convert("L")
             enlarged = crop.resize((crop.width * scale, crop.height * scale), Image.Resampling.LANCZOS)
             padded = ImageOps.expand(enlarged, 20, fill=255)
             try:
@@ -52,14 +72,18 @@ def review_lines(tile, readings, tesseract):
                 return replacements
             if len(lines) != 1:
                 continue
-            candidate = lines[0].text.strip(" '\"‘’“”")
+            candidate = lines[0].text.strip(" '\"‘’“”›")
             if text.startswith("-") and candidate.startswith("-"):
                 candidate = candidate[1:]
-            candidate = re.sub(r"\bLƯỚI NHỰA XÉP\b", "LƯỚI NHỰA XẾP", candidate)
+            similarity = SequenceMatcher(None, plain(text), plain(candidate)).ratio()
+            if 0.8 <= similarity < 0.84 and candidate not in votes:
+                if lines[0].confidence >= tesseract.minimum:
+                    votes.add(candidate)
+                continue
             if (tesseract.minimum <= lines[0].confidence <= 1 and not suspicious(candidate)
                     and len(candidate.split()) == len(text.split())
                     and all(c.isalpha() or c.isspace() for c in candidate)
-                    and SequenceMatcher(None, plain(text), plain(candidate)).ratio() >= 0.84
+                    and similarity >= 0.8
                     and re.search(r"[À-ỹ]", candidate)):
                 replacements[index] = (Reading(candidate, lines[0].confidence, reading.box), lang)
                 break

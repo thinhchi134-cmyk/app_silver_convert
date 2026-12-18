@@ -123,6 +123,19 @@ class ProgressPanel(QWidget):
                 f"Không rõ {data.get('abstained', 0)} · Lỗi {data.get('errors', 0)} · "
                 f"Vượt hạn mức {data.get('skipped_limit', 0)}"
             )
+        elif event == "agent":
+            saved, total = data["saved"], data["total"]
+            quota = data["limit"] or "∞"
+            self.status.setText(f"Lô {data['batch']}/{data['batches']} · AI đã lưu {saved}/{total} "
+                                f"({saved/max(total, 1):.1%})")
+            name = data["name"]
+            if data["member"]:
+                name += " → " + data["member"]
+            self.ai_file.setText(f"{name} · {data['seconds']} giây" if name else "")
+            self.current.setText(f"{data['stage']} · {data['message']} · Gọi {data['calls']}/{quota} "
+                                 f"· Cache {data['hits']}")
+            self.folder.clear()
+            self.show_destination(None)
         elif event == "export":
             self.status.setText("Đang xuất kết quả")
             self.folder.clear()

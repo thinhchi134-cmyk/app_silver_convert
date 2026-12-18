@@ -235,9 +235,21 @@ class MainWindow(QMainWindow):
             cad_unicode_debug=self.export_page.cad_unicode_debug.isChecked(),
             vlm=self.input_page.vlm.isChecked(), vlm_model=self.input_page.vlm_model.text().strip(),
             vlm_limit=self.input_page.vlm_mode.currentData(),
+            llm_diacritic=self.input_page.llm_fix.isChecked(),
+            llm_model=self.input_page.llm_model.text().strip(),
+            font_agents=self.input_page.font_fix.isChecked(),
+            font_model=self.input_page.font_model.text().strip(),
+            file_describe=self.input_page.file_describe.isChecked(),
+            describe_model=self.input_page.describe_model.text().strip(),
+            semantic_review=self.input_page.semantic_review.isChecked(),
+            semantic_model=self.input_page.semantic_model.text().strip(),
+            similar_files=self.input_page.similar_files.isChecked(),
             test_limit=test_limit,
             verify_source=self.input_page.verify_source.isChecked(),
             proposed_labels=self.input_page.proposed_labels.isChecked(),
+            agents=[name for name, box in self.input_page.agent_roles.items() if box.isChecked()],
+            agent_model=self.input_page.agent_model.text().strip(),
+            agent_limit=self.input_page.agent_limit.value(),
         )
 
     def open_saved_export(self):

@@ -119,6 +119,12 @@ def main(argv=None):
                 if report_progress:
                     print('SILVER_PROGRESS {"event":"file_done"}', flush=True)
                 continue
+            if p is None and error and error.startswith("raw file not found"):
+                # Không đối chiếu được tệp trong thư mục nguồn: bỏ qua im lặng, không ghi không báo cáo.
+                counts["not_found_skipped"] += 1
+                if args.pause_file and args.pause_file.is_file():
+                    raise SystemExit(PAUSED_EXIT_CODE)
+                continue
             if report_progress:
                 name = r.get("file_name") or r.get("file_path")
                 folder = str(p.parent) if p else None

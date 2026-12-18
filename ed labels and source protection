@@ -1,0 +1,18 @@
+ app/main_window.py                           |   2 [32m+[m
+ app/pages/input_page.py                      |   5 [32m+[m
+ app/workers/processing_worker.py             |   7 [32m+[m[31m-[m
+ core/converters/cad/oda_converter.py         |  23 [32m+++[m
+ core/converters/cad/proxy_inventory.py       |  53 [32m++++++[m
+ core/ocr/line_review.py                      |  94 [32m+++++++++++[m
+ core/ocr/ocr_router.py                       |  38 [32m++++[m[31m-[m
+ core/ocr/tesseract_engine.py                 |   6 [32m+[m[31m-[m
+ core/processing/pipeline.py                  | 104 [32m++++++++[m[31m----[m
+ core/processing/proposed_labels.py           | 232 [32m+++++++++++++++++++++++++++[m
+ core/processing/source_protection.py         |  88 [32m++++++++++[m
+ core/processing/text_correction.py           | 122 [32m+++++++++++++[m[31m-[m
+ core/readers/ese_reader.py                   |   5 [32m+[m[31m-[m
+ pipeline/silver_transfer/merge_extraction.py |   2 [32m+[m
+ pipeline/silver_transfer/search_silver.py    |  11 [32m+[m[31m-[m
+ tests/test_line_review.py                    |  27 [32m++++[m
+ tests/test_text_quality.py                   |  40 [32m+++++[m
+ 17 files changed, 812 insertions(+), 47 deletions(-)

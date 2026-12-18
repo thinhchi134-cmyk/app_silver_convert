@@ -28,6 +28,9 @@ class InputPage(Page):
         self.project = QLineEdit()
         self.project.setPlaceholderText("Ví dụ p132xx. Dùng khi không chọn template.")
         executable = sys.executable
+        project_python = Path(__file__).resolve().parents[2] / ".venv-gpu" / "Scripts" / "python.exe"
+        if os.environ.get("SILVER_BUNDLED_RUNTIME") != "1" and project_python.is_file():
+            executable = str(project_python)
         if os.environ.get("SILVER_BUNDLED_RUNTIME") == "1":
             executable = str(Path(executable).with_name("python.exe"))
         self.python = FileBrowser("Chọn Python xử lý", file_filter="Python (python.exe);;Mọi tệp (*)", initial=executable)
@@ -48,6 +51,39 @@ class InputPage(Page):
         self.vlm_model.setPlaceholderText("Mặc định qwen3.5:4b · hoặc nhập tên model local")
         self.vlm_model.setEnabled(False)
         self.vlm.toggled.connect(self.vlm_model.setEnabled)
+        self.llm_fix = QCheckBox("LLM gán dấu & tìm chữ khuyết cho chữ OCR của ảnh")
+        self.llm_fix.setToolTip("Chạy hai lượt LLM sau OCR: gán dấu tiếng Việt và bù chữ thiếu. "
+                                "Chữ có bằng chứng mâu thuẫn được giữ nguyên và gắn cờ xem lại.")
+        self.llm_model = QLineEdit()
+        self.llm_model.setPlaceholderText("Mặc định qwen3.5:4b · hoặc nhập tên model local")
+        self.llm_model.setEnabled(False)
+        self.llm_fix.toggled.connect(self.llm_model.setEnabled)
+        self.font_fix = QCheckBox("Agent font: khôi phục chữ hỏng bảng mã cũ (VNI/TCVN3/SHX)")
+        self.font_fix.setToolTip("Dò chữ hỏng font từ metadata DWG/PDF và mẫu tự động, rồi khôi phục về Unicode NFC. "
+                                 "Chunk không chắc chắn được giữ nguyên và gắn cờ xem lại.")
+        self.font_model = QLineEdit()
+        self.font_model.setPlaceholderText("Mặc định qwen3.5:4b · hoặc nhập tên model local")
+        self.font_model.setEnabled(False)
+        self.font_fix.toggled.connect(self.font_model.setEnabled)
+        self.file_describe = QCheckBox("Agent mô tả file: ghi mô tả 'file này là gì' vào detail")
+        self.file_describe.setToolTip("Mô tả từng file từ nội dung JSONL; khi nội dung kém chất lượng "
+                                      "thì đọc lại file thật. Luôn kèm một lượt model kiểm chứng "
+                                      "mô tả khớp với ảnh, tên file và thư mục.")
+        self.describe_model = QLineEdit()
+        self.describe_model.setPlaceholderText("Mặc định qwen3.5:4b · hoặc nhập tên model local")
+        self.describe_model.setEnabled(False)
+        self.file_describe.toggled.connect(self.describe_model.setEnabled)
+        self.semantic_review = QCheckBox("Agent rà ngữ nghĩa cho chunk OCR bị cờ")
+        self.semantic_review.setToolTip(
+            "Thẩm định các chunk rơi vào edge/conflict/vetoed-terms và manual review; "
+            "chỉ áp khi model chắc chắn, giữ nguyên văn bản cũ trong semantic_review.original.")
+        self.semantic_model = QLineEdit()
+        self.semantic_model.setPlaceholderText("Mặc định qwen3.5:4b · hoặc nhập tên model local")
+        self.semantic_model.setEnabled(False)
+        self.semantic_review.toggled.connect(self.semantic_model.setEnabled)
+        self.similar_files = QCheckBox("Tìm file tương tự cùng folder (trường similar_files)")
+        self.similar_files.setToolTip("So khớp tất định tên file (bỏ dấu, tên gần giống) và đuôi file "
+                                      "trong cùng folder, không dùng model. Tối đa 5 file tương tự mỗi record.")
         self.device = QComboBox()
         self.device.addItem("CPU", "cpu")
         if os.environ.get("SILVER_BUNDLED_RUNTIME") != "1":
@@ -88,6 +124,56 @@ class InputPage(Page):
         form.addRow("AI mô tả ảnh", self.vlm)
         form.addRow("Model Ollama", self.vlm_model)
         form.addRow("Ngân sách AI", self.vlm_mode)
+        form.addRow("LLM sửa dấu OCR", self.llm_fix)
+        form.addRow("Model LLM sửa dấu", self.llm_model)
+        form.addRow("Agent sửa font", self.font_fix)
+        form.addRow("Model LLM sửa font", self.font_model)
+        form.addRow("Agent mô tả file", self.file_describe)
+        form.addRow("Model mô tả file", self.describe_model)
+        form.addRow(self.semantic_review)
+        form.addRow("Model rà ngữ nghĩa", self.semantic_model)
+        form.addRow(self.similar_files)
+        from core.ai.agents import ROLES
+        from core.ai.ai_client import DEFAULT_MODEL, OllamaClient
+        self.agent_dialog = QDialog(self)
+        self.agent_dialog.setWindowTitle("Agent văn bản · Ollama local")
+        layout = QVBoxLayout(self.agent_dialog)
+        self.agent_roles = {}
+        self.agent_button = QPushButton("Thiết lập Agent · Đang tắt")
+        form.addRow("AI sau mỗi lô", self.agent_button)
+        self.agent_button.clicked.connect(self.agent_dialog.open)
+        self.agent_model = QLineEdit(DEFAULT_MODEL)
+        layout.addWidget(QLabel("Model Ollama trên máy"))
+        layout.addWidget(self.agent_model)
+        self.agent_limit = QSpinBox()
+        self.agent_limit.setRange(0, 1000000)
+        self.agent_limit.setValue(500)
+        layout.addWidget(QLabel("Số lượt tối đa mỗi lô (0 = không giới hạn)"))
+        layout.addWidget(self.agent_limit)
+        def update_agents():
+            count = sum(box.isChecked() for box in self.agent_roles.values())
+            text = f"{count} vai trò" if count else "Đang tắt"
+            self.agent_button.setText("Thiết lập Agent · " + text)
+        for role, title in ROLES.items():
+            box = self.agent_roles[role] = QCheckBox(title)
+            layout.addWidget(box)
+            box.toggled.connect(update_agents)
+        layout.addWidget(QLabel("Rà soát nhãn tự bật đề xuất nhãn offline cho job."))
+        test = QPushButton("Kiểm tra kết nối")
+        message = QLabel()
+        message.setWordWrap(True)
+        def check_model():
+            try:
+                OllamaClient(self.agent_model.text().strip()).check(vision=False)
+                message.setText("Model local sẵn sàng.")
+            except Exception as exc:
+                message.setText(str(exc))
+        test.clicked.connect(check_model)
+        layout.addWidget(test)
+        layout.addWidget(message)
+        close = QPushButton("Xong")
+        close.clicked.connect(self.agent_dialog.accept)
+        layout.addWidget(close)
 
         self.preview_status = QLabel()
         self.preview_status.setWordWrap(True)

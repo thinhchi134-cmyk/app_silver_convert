@@ -21,7 +21,7 @@ for (const line of readFileSync(input, 'utf8').replace(/^\uFEFF/, '').split(/\r?
   if (!line.trim()) continue;
   const row = JSON.parse(line);
   const hasText = row.chunks?.some(chunk =>
-    chunk.provenance?.stage === 'ocr' && typeof chunk.content === 'string' && chunk.content.trim());
+    ['ocr', 'emf_text'].includes(chunk.provenance?.stage) && typeof chunk.content === 'string' && chunk.content.trim());
   const noText = (row.status === 'METADATA_ONLY' || (row.chunks ?? []).some(chunk => chunk.provenance?.stage === 'vlm')) &&
     row.detail?.includes('No OCR text passed the confidence filter.');
   const file = hasText ? withText : noText ? withoutText : pending;

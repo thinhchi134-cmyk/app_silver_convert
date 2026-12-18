@@ -1,6 +1,7 @@
 """Offline Silver label proposals and resumable per-batch reporting."""
 
 from collections import Counter
+from core.processing.unicode_normalizer import normalize_record
 import csv
 import json
 from pathlib import Path, PureWindowsPath
@@ -152,7 +153,7 @@ def label_record(row):
                        "evidence": {code: evidence[code] for code in new}}
 
 
-def label_batch(directory, pause_file):
+def label_batch(directory, pause_file, process=label_record, *, on_saved=None, on_resume=None):
     filled = directory / "silver_filled.jsonl"
     partial = directory / "labels.partial.jsonl"
     original = directory / "labels.input.jsonl"
@@ -160,6 +161,7 @@ def label_batch(directory, pause_file):
         filled.rename(original)
     with original.open(encoding="utf-8-sig") as source, partial.open("a+b") as dest:
         dest.seek(0)
+        completed = 0
         for saved in dest:
             if not saved.endswith(b"\n"):
                 dest.truncate(dest.tell() - len(saved))
@@ -168,13 +170,19 @@ def label_batch(directory, pause_file):
             incoming = json.loads(next(source))
             if any(record.get(k) != incoming.get(k) for k in ("document_id", "version_id")):
                 raise ValueError("Label checkpoint does not match batch")
+            completed += 1
+        if on_resume:
+            on_resume(completed)
         for line in source:
             if pause_file.exists():
                 return False
             row = json.loads(line)
-            label_record(row)
-            dest.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+            if process(row) is False:
+                return False
+            dest.write((json.dumps(normalize_record(row), ensure_ascii=False) + "\n").encode("utf-8"))
             dest.flush()
+            if on_saved:
+                on_saved()
     partial.replace(filled)
     return True
 

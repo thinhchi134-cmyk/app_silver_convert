@@ -25,6 +25,7 @@ def output_folder_name(started):
 def job_environment(scratch, cache, *, cad_images=None, raw_root=None, ifc_elements=None,
                     cad_unicode_debug=None):
     values = {"TMPDIR": scratch, "TEMP": scratch, "TMP": scratch}
+    values["SILVER_FONT_CACHE"] = str(cache / "fonts")
     values["PADDLE_PDX_CACHE_HOME"] = os.environ.get("PADDLE_PDX_CACHE_HOME") or str(cache / "paddlex")
     if cad_images is not None:
         values.update(SILVER_CAD_IMAGES=str(cad_images), SILVER_CAD_SOURCE=str(raw_root))

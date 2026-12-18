@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unicodedata
+import re
 
 from .base_reader import chunk
 
@@ -58,18 +59,37 @@ def _text_issues(text: str, fonts: list[dict]) -> list[str]:
 def _ocr_candidate(ocr, page, page_number: int, embedded_text: str, fonts: list[dict]):
     if ocr is None:
         return None, None
-    try:
-        results = ocr.pdf_page(page)
-    except Exception as error:
-        return None, f"{type(error).__name__}: {error}"
-    results = [item for item in results if isinstance(item.get("content"), str) and item["content"].strip()]
+    results = []
+    failure = "OCR returned no text."
+    method = "ocr_fallback_legacy_font" if embedded_text else "ocr_scan"
+    retry = getattr(ocr, "pdf_image_retry", None)
+    large_scan = retry and not embedded_text and max(page.rect.width,page.rect.height)>2600
+    for read in ((retry, ocr.pdf_page) if large_scan else (ocr.pdf_page, retry)):
+        if read is None:
+            continue
+        try:
+            found = [item for item in read(page) if isinstance(item.get("content"), str) and item["content"].strip()]
+        except Exception as error:
+            if not results:
+                failure = f"{type(error).__name__}: {error}"
+            continue
+        if sum(len(z["content"]) for z in found) > sum(len(z["content"]) for z in results):
+            results = found
+            if read != ocr.pdf_page:
+                method = "ocr_image_retry"
+        if sum(c.isalpha() for z in results for c in z["content"]) >= 24:
+            break
     if not results:
-        return None, "OCR returned no text."
+        return None, failure
     results.sort(key=lambda item: (
         (item.get("provenance") or {}).get("bbox", (0, 0, 0, 0))[1],
         (item.get("provenance") or {}).get("bbox", (0, 0, 0, 0))[0],
     ))
     candidate = "\n".join(item["content"].strip() for item in results)
+    if embedded_text and len(results) >= 8 and sum(
+            len(item["content"].strip()) <= 4 for item in results) > .55 * len(results) and not any(
+            len(word) >= 5 and word.isalpha() for word in candidate.split()):
+        return None, "Fragmented OCR, numeric content cannot be verified."
     alpha_count = sum(char.isalpha() for char in candidate)
     bad_controls = sum(
         unicodedata.category(char) == "Cc" and char not in "\t\n\r\f"
@@ -82,14 +102,39 @@ def _ocr_candidate(ocr, page, page_number: int, embedded_text: str, fonts: list[
     for index, item in enumerate(results):
         item["chunk_no"] = 0  # assigned by read() after page routing
         provenance = item.setdefault("provenance", {})
+        if re.search(r"(?<!\d)(?:\d{1,2}\s*[/.-]\s*){1,2}(?:19|20)\d{2}\b", item["content"]):
+            provenance.update(needs_review=True, pdf_review_reason="verify_date_against_page")
         provenance.update({
-            "pdf_text_method": "ocr_fallback_legacy_font",
+            "pdf_text_method": method,
             "pdf_font_info": fonts,
             "pdf_embedded_text_raw": embedded_text if index == 0 else None,
             "pdf_page_ocr_chunks": len(results),
         })
         item["page_number"] = page_number
     return results, None
+
+
+def _merge_native(page, recovered, candidates):
+    import pymupdf
+    from core.ocr.ocr_router import PDF_SCALE, overlaps
+    lines, fixed, missing = recovered
+    native = []
+    for box, value in lines:
+        rect = pymupdf.Rect(box) * page.rotation_matrix
+        bounds = tuple(round(x*PDF_SCALE) for x in rect)
+        native.append({"page_number": page.number+1, "section_title":"PDF text",
+                       "content":value, "provenance":{"stage":"pdf_text", "pdf_text_method":"font_recovery",
+                       "bbox":bounds, "coordinate_space":"pdf_pixels_216dpi",
+                       "needs_review":True, "unresolved_glyphs":value.count("�")}})
+    supplement = []
+    for item in candidates:
+        meta = item["provenance"]
+        box = meta.get("bbox")
+        if not box or meta.get("coordinate_space") != "pdf_pixels_216dpi":
+            continue
+        if not any(overlaps(box,z["provenance"]["bbox"]) for z in native):
+            supplement.append(item)
+    return native + supplement
 
 
 def read(path, ext, ocr, *, filetype=None):
@@ -107,13 +152,41 @@ def read(path, ext, ocr, *, filetype=None):
             text = page.get_text("text")
             fonts = _font_inventory(doc, page)
             issues = _text_issues(text, fonts)
+            if text.strip() and filetype is None:
+                if "�" in page.get_text("text",flags=0) and "replacement_character" not in issues:
+                    issues.append("missing_unicode_map")
+                if page.get_images() and len(text)<20000:
+                    trace = page.get_texttrace()
+                    if trace and all(t["type"] == 3 for t in trace):
+                        issues.append("invisible_text_layer")
             # Missing ToUnicode is a strong diagnostic, but the correction
             # pipeline can apply a verified VNI/TCVN map from the font name.
             # OCR only when extracted characters are visibly damaged.
             requires_ocr = any(
-                issue in issues for issue in ("control_characters", "replacement_character")
+                issue in issues for issue in ("control_characters", "replacement_character",
+                                              "missing_unicode_map", "invisible_text_layer")
             )
 
+            if text.strip() and requires_ocr:
+                if "invisible_text_layer" in issues:
+                    errors.append(f"page {page_number}: invisible text layer requires verification")
+                elif filetype is None:
+                    from .pdf_glyphs import recover
+                    recovered = recover(page, fonts)
+                    if recovered and recovered[1] and (recovered[1] > recovered[2]*2 or
+                            (recovered[1] >= 10 and recovered[2] < .03*len(text))):
+                        supplemental = []
+                        if len(recovered[0]) < 60:
+                            supplemental, _ = _ocr_candidate(ocr,page,page_number,text,fonts)
+                        for item in _merge_native(page,recovered,supplemental or []):
+                            item["chunk_no"] = len(chunks)+1
+                            chunks.append(item)
+                        errors.append(f"page {page_number}: font recovery, {recovered[2]} unresolved glyphs")
+                        continue
+                    if "missing_unicode_map" in issues and not any(
+                            issue in issues for issue in ("control_characters","replacement_character")):
+                        unresolved_pages += 1
+                        requires_ocr = False
             if text.strip() and requires_ocr:
                 ocr_chunks, ocr_error = _ocr_candidate(ocr, page, page_number, text, fonts)
                 if ocr_chunks:
@@ -125,6 +198,8 @@ def read(path, ext, ocr, *, filetype=None):
                 unresolved_pages += 1
                 if ocr_error:
                     errors.append(f"page {page_number}: {ocr_error}")
+                    if "invisible_text_layer" in issues and "Fragmented OCR" in ocr_error:
+                        continue
 
             if text.strip():
                 result = chunk(
@@ -144,7 +219,7 @@ def read(path, ext, ocr, *, filetype=None):
                         "pdf_font_info": fonts,
                         "pdf_text_issues": issues,
                     }
-                    if len(legacy_encodings) == 1 and not any(
+                    if len(legacy_encodings) == 1 and all(f["legacy_encoding"] for f in fonts) and not any(
                         issue in issues for issue in ("control_characters", "replacement_character")
                     ):
                         provenance["verified_encoding"] = next(iter(legacy_encodings))

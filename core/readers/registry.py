@@ -102,7 +102,7 @@ def extract(path, ocr=None, *, oda_path=None, archive_temp_dir=None, archive_pro
         return read_dwg_modelspace(path, oda_path, temp_dir=archive_temp_dir)
     if ext in ARCHIVES or ext in LEGACY_OFFICE:
         return other_readers.read_container(
-            path, ext, ocr, extract, SUPPORTED - BACKUP_TYPES - auxiliary_readers.TEMP_EXTENSIONS - ETABS_COMPANION_ONLY,
+            path, ext, ocr, extract, SUPPORTED,
             oda_path, archive_temp_dir=archive_temp_dir,
             archive_progress=archive_progress,
         )

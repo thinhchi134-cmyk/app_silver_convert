@@ -21,6 +21,10 @@ class ProcessingWorker(QObject):
         environment.insert("PYTHONIOENCODING", "utf-8")
         environment.insert("PYTHONUNBUFFERED", "1")
         environment.insert("SILVER_PROGRESS", "1")
+        environment.insert("SILVER_HYBRID_OCR", "1")
+        for flag in ("SILVER_OCR_REGIONS", "SILVER_OCR_ENSEMBLE", "SILVER_OCR_NO_MARKS"):
+            if not environment.contains(flag):
+                environment.insert(flag, "1")
         self.process.setProcessEnvironment(environment)
         self.process.setWorkingDirectory(str(root))
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -41,7 +45,11 @@ class ProcessingWorker(QObject):
               tesseract=None, languages="vie+eng", project=None,
               vlm=False, vlm_model="", vlm_limit=30, archive_temp_dir=None, test_limit=None,
               cad_images_dir=None, export_ifc_elements=False, cad_unicode_debug=False,
-              verify_source=False, proposed_labels=False):
+              verify_source=False, proposed_labels=False, agents=None, agent_model="", agent_limit=500,
+              llm_diacritic=False, llm_model="", llm_limit=0,
+              font_agents=False, font_model="",
+              file_describe=False, describe_model="", similar_files=False,
+              semantic_review=False, semantic_model=""):
         args = [
             "-u", "-m", "core.processing.pipeline",
             "--raw-root", str(raw_root),
@@ -58,6 +66,10 @@ class ProcessingWorker(QObject):
             args.append("--verify-source")
         if proposed_labels:
             args.append("--proposed-labels")
+        if agents:
+            args.extend(["--agents", *agents, "--agent-limit", str(agent_limit)])
+            if agent_model:
+                args.extend(["--agent-model", agent_model])
         if cad_images_dir:
             args.extend(["--cad-images-dir", str(cad_images_dir)])
         if export_ifc_elements:
@@ -70,6 +82,26 @@ class ProcessingWorker(QObject):
             args.extend(["--vlm", "--vlm-limit", str(vlm_limit)])
             if vlm_model:
                 args.extend(["--vlm-model", vlm_model])
+        if llm_diacritic:
+            args.append("--llm-diacritic")
+            if llm_model:
+                args.extend(["--llm-model", llm_model])
+            if llm_limit:
+                args.extend(["--llm-limit", str(llm_limit)])
+        if font_agents:
+            args.append("--font-agents")
+            if font_model:
+                args.extend(["--font-model", font_model])
+        if file_describe:
+            args.append("--file-describe")
+            if describe_model:
+                args.extend(["--describe-model", describe_model])
+        if semantic_review:
+            args.append("--semantic-review")
+            if semantic_model:
+                args.extend(["--semantic-model", semantic_model])
+        if similar_files:
+            args.append("--similar-files")
         self.decoder.reset()
         self.pending = ""
         self.abort_requested = False

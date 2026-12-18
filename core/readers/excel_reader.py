@@ -17,14 +17,16 @@ def read_delimited(path, ext, ocr):
             dialect = csv.excel_tab if ext == ".tsv" else csv.excel
         reader = csv.reader(stream, dialect)
         header = next(reader, [])
-        count = sum(1 for _ in reader)
+        count = 0
+        for count, values in enumerate(reader, 1):
+            content = "; ".join(value.strip() for value in values if value.strip())
+            if content:
+                chunks.extend(chunk(len(chunks)+2, part, "Table data") for part in split_text(content))
     description = (
         f"Table columns: {', '.join(header)}. Data rows: {count}. "
         f"Source: {path.name}."
     )
-    return [chunk(1, description, "Table schema")], None, (
-        "Only table schema is indexed here; rows remain in raw CSV."
-    ), "SUCCESS", False
+    return [chunk(1, description, "Table schema"), *chunks], None, "", "SUCCESS", True
 
 
 def _display(value):

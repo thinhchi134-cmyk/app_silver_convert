@@ -107,10 +107,18 @@ function projectFolder(record, line) {
   if (!folders.length && rootName && !win32.parse(filePath).root && !/[\\/]/.test(filePath)) {
     folders = [rootName];
   }
-  const project = record.project_code ?? (folders[0]?.toLowerCase() === '_inbox_to-code'
+  let project = record.project_code ?? (folders[0]?.toLowerCase() === '_inbox_to-code'
     ? folders.slice(0, 2).join('/') : folders[0]);
   if (typeof project !== 'string' || !project.trim()) {
-    throw new Error(`Line ${line}: thiếu project_code hoặc đường dẫn tệp không nằm dưới thư mục nguồn đã chọn.`);
+    // Template xuất từ máy chủ có thể trỏ UNC không nằm dưới thư mục nguồn đã chọn:
+    // không đối chiếu máy chủ hay đuôi tệp, lấy folder gần cuối đường dẫn làm dự án.
+    const parts = filePath.split(/[\\/]+/)
+      .filter(part => part && part !== '.' && !/^[a-z]:$/i.test(part));
+    const parents = parts.slice(0, -1);
+    if (parents.length) project = parents[parents.length - 1];
+  }
+  if (typeof project !== 'string' || !project.trim()) {
+    throw new Error(`Line ${line}: thiếu project_code và đường dẫn tệp không có thư mục cha.`);
   }
   const slug = project.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+|[-_]+$/g, '');
   if (slug === project.toLowerCase() && slug.length <= 80 &&
