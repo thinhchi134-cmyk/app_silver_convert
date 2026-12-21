@@ -31,31 +31,34 @@ class NoMarksWiringTests(unittest.TestCase):
                 os.environ[key] = value
             return router.open_ocr(*args, **kwargs)
 
-    def test_default_keeps_mobile_and_tesseract(self):
-        ocr = self._open("paddle", .85, "cpu", tesseract_path="C:/tesseract.exe")
-        self.assertEqual(ocr.readers[0].name, PADDLE_RECOGNIZER)
-        self.assertIsNotNone(ocr.pdf_reader)
+    def test_default_keeps_tesseract(self):
+        # PaddleOCR đã gỡ khỏi app (21/12/2026): mặc định legacy là Tesseract.
+        ocr = self._open("tesseract", .85, "cpu", tesseract_path="C:/tesseract.exe")
+        self.assertEqual(ocr.readers[0].name, "tesseract/vie+eng")
+        self.assertIsNone(ocr.pdf_reader)  # mode tesseract: reader chính là Tesseract
         self.assertIsNone(ocr.ensemble_readers)
         self.assertIsNone(ocr.hybrid)
 
-    def test_no_marks_keeps_mobile_and_tesseract(self):
-        ocr = self._open("paddle", .85, "cpu", tesseract_path="C:/tesseract.exe", no_marks=True)
-        self.assertEqual(ocr.readers[0].name, PADDLE_RECOGNIZER)
-        self.assertIsNotNone(ocr.pdf_reader)
+    def test_no_marks_keeps_tesseract(self):
+        ocr = self._open("tesseract", .85, "cpu", tesseract_path="C:/tesseract.exe", no_marks=True)
+        self.assertEqual(ocr.readers[0].name, "tesseract/vie+eng")
+        self.assertIsNone(ocr.pdf_reader)
         self.assertTrue(ocr.no_marks)
         self.assertIsNone(ocr.ensemble_readers)
         self.assertIsNone(ocr.hybrid)
 
-    def test_no_marks_env_keeps_ensemble_and_hybrid(self):
+    def test_no_marks_env_keeps_hybrid_but_drops_paddle_ensemble(self):
+        # ensemble + regions là tính năng paddle-only — đã chết từ khi gỡ paddle;
+        # hybrid (Tesseract + VietOCR) vẫn sống độc lập với paddle.
         env = {"SILVER_OCR_NO_MARKS": "1", "SILVER_OCR_ENSEMBLE": "1",
                "SILVER_HYBRID_OCR": "1", "SILVER_OCR_REGIONS": "1"}
         with mock.patch("core.ocr.ensemble.ensemble_readers", return_value=["ensemble"]), \
                 mock.patch.object(router, "find_spec", return_value=True):
-            ocr = self._open("paddle", .85, "cpu", tesseract_path="C:/tesseract.exe", env=env)
-        self.assertEqual(ocr.readers[0].name, PADDLE_RECOGNIZER)
-        self.assertEqual(ocr.ensemble_readers, ["ensemble"])
+            ocr = self._open("tesseract", .85, "cpu", tesseract_path="C:/tesseract.exe", env=env)
+        self.assertEqual(ocr.readers[0].name, "tesseract/vie+eng")
+        self.assertIsNone(ocr.ensemble_readers)
         self.assertIsNotNone(ocr.hybrid)
-        self.assertTrue(ocr.regions)  # vùng vẫn chọn được, độc lập với no_marks
+        self.assertFalse(ocr.regions)  # vùng cần paddle reader — không còn
 
     def test_no_marks_preserves_tesseract_mode(self):
         ocr = self._open("tesseract", .85, "cpu", tesseract_path="C:/tesseract.exe", no_marks=True)
@@ -63,7 +66,7 @@ class NoMarksWiringTests(unittest.TestCase):
         self.assertIsNone(ocr.pdf_reader)
 
     def test_fold_only_after_detection(self):
-        ocr = self._open("paddle", .85, no_marks=True)
+        ocr = self._open("tesseract", .85, no_marks=True)
         rows = [{"content": "ĐỘ DÀY 3,5 mm", "provenance": {"bbox": (1, 2, 3, 4)}}]
         self.assertEqual(ocr._export_rows(rows)[0]["content_no_marks"], "DO DAY 3,5 mm")
         self.assertEqual(rows[0]["content"], "ĐỘ DÀY 3,5 mm")

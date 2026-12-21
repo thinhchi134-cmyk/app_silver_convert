@@ -24,21 +24,19 @@ PDF_SCALE = 3
 def add_arguments(parser):
     parser.add_argument("--tesseract-path", type=Path, help="Tesseract executable for scanned PDF pages.")
     parser.add_argument("--tesseract-languages", default="vie+eng")
-    parser.add_argument("--ocr", choices=("paddle", "google", "fallback", "tesseract"),
+    parser.add_argument("--ocr", choices=("tesseract", "google"), default="tesseract",
                         help="OCR images and scanned PDF pages. Google modes send crops to Cloud Vision.")
     parser.add_argument("--ocr-min-confidence", type=float, default=0.85)
     parser.add_argument("--ocr-device", choices=("cpu", "gpu"), default="cpu",
-                        help="Device for local PaddleOCR. GPU requires a CUDA-enabled PaddlePaddle build.")
+                        help="Cờ di sản — không còn dùng từ khi PaddleOCR bị gỡ khỏi app.")
 
-# hàm validate_arguments(parser, args) kiểm tra các đối số OCR đã được cung cấp. 
-#Nó đảm bảo rằng giá trị độ tin cậy tối thiểu nằm trong khoảng từ 0 đến 1 và nếu chế độ OCR là GPU, thì chế độ OCR phải là "paddle" hoặc "fallback". Nếu không, nó sẽ báo lỗi.
+# hàm validate_arguments(parser, args) kiểm tra các đối số OCR đã được cung cấp.
+#Nó đảm bảo rằng giá trị độ tin cậy tối thiểu nằm trong khoảng từ 0 đến 1.
 def validate_arguments(parser, args):
-    if args.tesseract_path and args.ocr not in {"paddle", "tesseract"}:
-        parser.error("--tesseract-path requires --ocr paddle or tesseract")
+    if args.tesseract_path and args.ocr not in {"tesseract"}:
+        parser.error("--tesseract-path requires --ocr tesseract")
     if not 0 <= args.ocr_min_confidence <= 1:
         parser.error("--ocr-min-confidence must be between 0 and 1")
-    if args.ocr_device == "gpu" and args.ocr not in {"paddle", "fallback"}:
-        parser.error("--ocr-device gpu requires --ocr paddle or --ocr fallback")
 
 # Kết quả OCR bất biến gồm văn bản, độ tin cậy và tọa độ vùng chữ.
 @dataclass(frozen=True)
@@ -86,9 +84,7 @@ def open_ocr(mode, minimum, device="cpu", *, tesseract_path=None, tesseract_lang
              ensemble=False, regions=False, no_marks=False):
     no_marks = no_marks or os.environ.get("SILVER_OCR_NO_MARKS") == "1"
     readers = []
-    if mode in {"paddle", "fallback"}:
-        readers.append(PaddleReader(device))
-    if mode in {"google", "fallback"}:
+    if mode == "google":
         readers.append(GoogleReader())
     pdf_reader = None
     if tesseract_path:

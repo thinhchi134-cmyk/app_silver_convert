@@ -52,11 +52,14 @@ class AeroFlagResolution:
     routing: bool
     deskew_first: bool
     reason: str
+    lean: bool = False
+    search_text_only: bool = False
 
     def to_dict(self) -> dict:
         return {"enabled": self.enabled, "bundled": self.bundled,
                 "routing": self.routing, "deskew_first": self.deskew_first,
-                "reason": self.reason}
+                "reason": self.reason, "lean": self.lean,
+                "search_text_only": self.search_text_only}
 
 
 def resolve_flags(env=None) -> AeroFlagResolution:
@@ -73,17 +76,32 @@ def resolve_flags(env=None) -> AeroFlagResolution:
     else:
         reason = "enabled"
     return AeroFlagResolution(enabled=enabled, bundled=bundled, routing=routing,
-                              deskew_first=deskew_first, reason=reason)
+                              deskew_first=deskew_first, reason=reason,
+                              lean=routing and env.get("SILVER_AERO_LEAN", "1") != "0",
+                              search_text_only=enabled and env.get("SILVER_AERO_SEARCH_TEXT_ONLY", "1") != "0")
 
 
-def resolve_recognition_options(flags: AeroFlagResolution) -> RecognitionOptions:
-    """Cấu hình V2 mặc định cho app: adaptive ladder, paddle primary,
-    tesseract fallback; routing/deskew-first theo stage flags."""
+def resolve_recognition_options(flags: AeroFlagResolution,
+                                env=None) -> RecognitionOptions:
+    """Cấu hình mặc định cho app (V4 search-oriented): adaptive ladder,
+    VietOCR primary (engine nhận dạng chính cho tiếng Việt), tesseract đối
+    chiếu. PaddleOCR đã gỡ khỏi app (21/12/2026): detection dùng VLM grounding
+    (det_vlm_ground), không còn paddle_rec. routing/deskew-first theo stage flags."""
+    env = os.environ if env is None else env
+    lean = flags.lean
+    if flags.bundled:
+        primary, fallbacks = "tesseract_rec", ()
+    else:
+        primary = "vietocr_rec"
+        fallbacks = ["tesseract_rec"]
     return RecognitionOptions(
         policy="adaptive",
-        corroborate_letters=True,
-        primary_engine="paddle_rec",
-        fallback_engines=("tesseract_rec",),
+        lean=lean,
+        search_text_only=flags.search_text_only,
+        corroborate_letters=not lean,
+        variant_retry_limit=1,
+        primary_engine=primary,
+        fallback_engines=tuple(fallbacks),
         language_routing=flags.routing,
         deskew_first_angle_deg=2.0 if flags.deskew_first else None,
     )
@@ -113,6 +131,27 @@ def _default_runner(path: str, *, recognition_options: RecognitionOptions):
     routing tắt ⇒ giữ nguyên chữ ký call cũ."""
     from core.aero.imaging.preprocessing import PreprocessingConfig
     kwargs = {}
+    search = getattr(recognition_options, "search_text_only", False)
+    lean = getattr(recognition_options, "lean", False)
+    if search:
+        from core.aero.controller import ControllerOptions
+        # Recovery would schedule the deferred dimensions for OCR again.
+        kwargs["options"] = ControllerOptions(run_recovery=False)
+    if lean or search:
+        from core.aero.decision.engine import DecisionOptions
+        from core.aero.quality.verification import VerifyOptions
+        kwargs.update(
+            decision_options=DecisionOptions(enable_cross_region=not lean, lean=lean,
+                                             search_text_only=search),
+            verify_options=VerifyOptions(enable_vote=not lean, lean=lean, search_text_only=search))
+    if lean:
+        from core.aero.quality.recovery import RecoveryOptions
+        kwargs.update(
+            preprocessing_config=PreprocessingConfig(small_height=32, target_height=96,
+                                                     max_variants=3),
+            recovery_options=RecoveryOptions(enable_variant_retry=False,
+                                             max_redetections=1, max_recognitions=1,
+                                             max_reverify_calls=1))
     if getattr(recognition_options, "corroborate_letters", False):
         kwargs["preprocessing_config"] = PreprocessingConfig(
             small_height=40, target_height=144, max_variants=5,
@@ -158,6 +197,9 @@ def _apply_llm_fix(rows, path):
     Cổng tắt / thiếu Ollama / lỗi bất kỳ ⇒ trả rows nguyên bản — correction
     không bao giờ làm sập hay mất chữ OCR gốc (llm_before giữ trong provenance
     khi vá thành công)."""
+    if any((row.get("provenance", {}).get("aero") or {}).get("decision")
+           for row in rows or ()):
+        return rows
     fixer = _llm_fixer()
     if fixer is None or not rows:
         return rows
@@ -180,23 +222,34 @@ class RowMapper:
         for r in (getattr(result, "rows", ()) or ()):
             text = str(r.get("text") or "")
             conf = r.get("confidence_raw")
-            # parity filter legacy (ocr_router.py:298-300): confidence tối thiểu
-            # + phải có ký tự alnum — row không đạt KHÔNG phát hành (B5 xử empty).
-            if (conf is not None and conf < minimum) or not any(c.isalnum() for c in text):
+            decision = (r.get("provenance") or {}).get("decision")
+            # Preserve V3 evidence even below the legacy publication threshold.
+            if not decision and ((conf is not None and conf < minimum)
+                                 or not any(c.isalnum() for c in text)):
                 dropped += 1
                 continue
             bbox = r.get("bbox")
+            aero = {
+                "state": r.get("state"),
+                "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                "evidence_ref": (r.get("provenance") or {}).get("rec_id"),
+                # region_id cho aero_search.jsonl (định danh vùng chữ).
+                "region": r.get("region"),
+            }
+            # AERO V3 decision engine: mang classification/reason/candidates
+            # ra provenance để export aero_unresolved.jsonl (không mất dữ liệu
+            # chưa phân xử được — master prompt §14.4).
+            if decision:
+                aero["decision"] = decision
+                if r.get("state") in ("review_required", "conflict", "unresolved"):
+                    aero["unresolved"] = decision
             prov = {
                 "stage": "ocr",
                 "model": r.get("engine") or "aero",
                 "confidence": conf,
                 "bbox": tuple(float(v) for v in bbox) if bbox else None,
                 "coordinate_space": "image_pixels",
-                "aero": {
-                    "state": r.get("state"),
-                    "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-                    "evidence_ref": (r.get("provenance") or {}).get("rec_id"),
-                },
+                "aero": aero,
             }
             row = {"page_number": page_number, "section_title": "OCR",
                    "content": text, "provenance": prov}

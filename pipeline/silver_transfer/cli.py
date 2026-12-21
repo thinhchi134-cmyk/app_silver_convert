@@ -100,6 +100,13 @@ def run(argv):
         from .merge_extraction import merge
         merge(base, silver, sources)
 
+    if os.environ.get("SILVER_AERO_ENABLED") == "1":
+        from core.processing.ocr_review import filter_aero_filled
+        if base == silver:
+            from shutil import copyfile
+            copyfile(silver, out / "silver_base.jsonl")
+        filter_aero_filled(silver)
+
     from core.processing.text_correction import clean_silver
     correction_stats = clean_silver(
         silver,
@@ -115,7 +122,12 @@ def run(argv):
 
         separate_image_ocr_details(silver)
     if (args.index or args.ocr) and not args.defer_handoff:
-        invoke("index", ["build", *silver_args, "--out", out / "search"])
+        # V4: nếu có aero_search.jsonl (AERO export verified+searchable) thì
+        # nạp thêm vào keyword index với state riêng để xếp hạng.
+        aero_args = (["--aero-search", str(out / "aero_search.jsonl")]
+                     if (out / "aero_search.jsonl").is_file() else [])
+        invoke("index", ["build", *silver_args, *aero_args,
+                         "--out", out / "search"])
     if not args.defer_handoff:
         invoke("finalize", [*silver_args, "--out", out / "handoff"])
     print(f"Silver Transfer output: {out}")

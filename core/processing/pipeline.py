@@ -358,18 +358,31 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
             for part in batch_folders(directory):
                 silver = part / "silver_filled.jsonl"
                 if options.aero and batch["processing_group"] in {"anh-ocr", "pdf", "archive"}:
-                    from core.processing.ocr_review import export_aero_content
+                    from core.processing.ocr_review import (
+                        export_aero_content, export_aero_search,
+                        export_aero_unresolved)
                     base = part / "silver_base.jsonl"
                     if base.is_file():
                         final = export_aero_content(base)
+                        unresolved = export_aero_unresolved(base)
+                        search = export_aero_search(base)
                         log_event(log, f"AERO content: {final}")
+                        log_event(log, f"AERO unresolved: {unresolved}")
+                        log_event(log, f"AERO search: {search}")
                 if (options.proposed_labels or options.agents or batch["processing_group"] == "anh-ocr") and silver.stat().st_size:
                     for args, folder in ((["index", "build"], "search"), (["finalize"], "handoff")):
                         if (part / folder).exists():
                             retain_partial(output, part / folder)
+                        # V4: search index nhận thêm aero_search.jsonl
+                        # (verified + searchable, state riêng để xếp hạng).
+                        extra = (["--aero-search",
+                                  str(part / "aero_search.jsonl")]
+                                 if args[0] == "index"
+                                 and (part / "aero_search.jsonl").is_file()
+                                 else [])
                         run_command([sys.executable, "-m", "silver_transfer", *args,
                                      "--silver", str(silver), "--raw-root", str(raw),
-                                     "--out", str(part / folder)], log, cwd=ENGINE)
+                                     "--out", str(part / folder), *extra], log, cwd=ENGINE)
                 save_batch_errors(part)
             if options.vlm_limit:
                 remaining -= calls
@@ -502,10 +515,9 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
             "--proofread-limit", str(remaining),
         ])
     if group in OCR_GROUPS:
-        bundled = os.environ.get("SILVER_BUNDLED_RUNTIME") == "1"
-        if not bundled:
-            args.extend(["--ocr", "paddle", "--ocr-device", options.ocr_device])
-        elif tesseract:
+        # PaddleOCR đã gỡ khỏi app (21/12/2026): legacy chỉ còn Tesseract;
+        # ảnh/PDF đọc bằng AERO (detector VLM grounding) hoặc metadata-only.
+        if tesseract:
             args.extend(["--ocr", "tesseract"])
         else:
             log_event(log, "Máy chưa có Tesseract. Tiếp tục đọc nội dung có sẵn và metadata.")
@@ -813,7 +825,8 @@ def retry_partial_zip(options):
                 bundled = os.environ.get("SILVER_BUNDLED_RUNTIME") == "1"
                 ocr = None
                 if not bundled or options.tesseract_path:
-                    ocr = open_ocr("tesseract" if bundled else "paddle", 0.85, options.ocr_device,
+                    # PaddleOCR đã gỡ khỏi app (21/12/2026) — legacy chỉ còn Tesseract.
+                    ocr = open_ocr("tesseract", 0.85, options.ocr_device,
                                    tesseract_path=options.tesseract_path,
                                    tesseract_languages=options.tesseract_languages)
                 with verify_source(raw, output / "source_integrity_retry.json", options.verify_source):

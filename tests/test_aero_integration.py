@@ -60,12 +60,25 @@ class FlagMatrixTests(unittest.TestCase):
         self.assertTrue(_flags({}).deskew_first)
 
     def test_recognition_options_follow_flags(self):
+        # V4: VietOCR primary cho tiếng Việt; PaddleOCR đã gỡ khỏi app (21/12).
         opts = resolve_recognition_options(_flags({AERO_ENABLED_ENV: "1"}))
         self.assertEqual(opts.policy, "adaptive")
-        self.assertEqual(opts.primary_engine, "paddle_rec")
+        self.assertEqual(opts.primary_engine, "vietocr_rec")
         self.assertEqual(tuple(opts.fallback_engines), ("tesseract_rec",))
+        import os
+        from unittest import mock
+        # env paddle cũ không còn tác dụng — fallback không thể chứa paddle_rec.
+        with mock.patch.dict(os.environ, {"SILVER_AERO_PADDLE_REC": "1"}):
+            with_paddle = resolve_recognition_options(
+                _flags({AERO_ENABLED_ENV: "1"}))
+        self.assertEqual(tuple(with_paddle.fallback_engines), ("tesseract_rec",))
         self.assertEqual(opts.deskew_first_angle_deg, 2.0)
         self.assertTrue(opts.language_routing)
+        self.assertTrue(opts.lean)
+        legacy = resolve_recognition_options(_flags({
+            AERO_ENABLED_ENV: "1", "SILVER_AERO_LEAN": "0"}))
+        self.assertFalse(legacy.lean)
+        self.assertTrue(legacy.corroborate_letters)
         self.assertFalse(_flags({AERO_ENABLED_ENV: "1", ROUTING_ENV: "0"}).routing)
         self.assertFalse(_flags({AERO_ENABLED_ENV: "1", BUNDLED_ENV: "1"}).routing)
         opts2 = resolve_recognition_options(

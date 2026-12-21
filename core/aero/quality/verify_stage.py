@@ -110,6 +110,51 @@ def _no_verification_state(upstream_state: str) -> ProcessingState:
     return ProcessingState.NOT_APPLICABLE
 
 
+def _focused_reread(cand, original, readings, reread):
+    """Require an independent full-line match. For disputed digits also
+    check the isolated glyph, using whitespace valleys for segmentation."""
+    import cv2
+    import numpy as np
+
+    from core.aero.imaging.preprocessing import focused_view
+
+    text = nfc_info(cand["text"])[1].strip()
+    numeric = text.isdecimal()
+    if len(readings) > 1 and not all(t.isdecimal() and len(t) == len(text) for t in readings):
+        return None
+    prepared = focused_view(original, numeric)
+    if prepared is None:
+        return None
+    gray, view, scale, padded = prepared
+
+    def match(image, suffix):
+        result = reread(dict(cand, rec_id=cand["rec_id"] + suffix), image)
+        if result and result[0] != cand["engine"]:
+            return result[0], nfc_info(result[1].text or "")[1].strip()
+        return None
+
+    line = match(padded, ":focus")
+    if not line or line[1] != text:
+        return None
+    if len(readings) == 1:
+        return line[0]
+    diff = [i for i in range(len(text)) if len({t[i] for t in readings}) > 1]
+    if len(diff) != 1:
+        return None
+    _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    ink = mask == (0 if mask.mean() > 127 else 255)
+    edges = np.flatnonzero(np.diff(np.r_[False, ink.any(axis=0), False]))
+    if len(edges) != 2 * len(text):
+        return None
+    i = diff[0]
+    left, right = edges[2*i:2*i+2]
+    glyph = view[:, round(left * scale):round(right * scale)]
+    glyph = cv2.copyMakeBorder(glyph, 0, 0, 5, 5, cv2.BORDER_REPLICATE)
+    if match(glyph, ":digit") == (line[0], text[i]):
+        return line[0]
+    return None
+
+
 def _build_default_reread(buffers, adapters):
     """Re-read mặc định: engine KHÁC engine đã nhận dạng, trên chính buffer
     variant của candidate (cross-engine confirmation — spec §5). Adapter lỗi
@@ -195,6 +240,8 @@ def verify_regions(recognition_result, options=None, reread=None,
     dictionary = terms["terms"]
     known_good = terms["known_good"]
 
+    use_focus = reread is None
+    focus_budget = 24
     if reread is None:
         reread = _build_default_reread(buffers, adapters)
     reread_unavailable = reread is None
@@ -226,6 +273,8 @@ def verify_regions(recognition_result, options=None, reread=None,
             continue
 
         nfc_texts = {nfc_info(c["text"])[1].strip() for c in valid}
+        if options.search_text_only and not any(ch.isalpha() for t in nfc_texts for ch in t):
+            continue
         conflict = len(nfc_texts) > 1
         if conflict:
             totals["conflicts"] += 1
@@ -245,6 +294,7 @@ def verify_regions(recognition_result, options=None, reread=None,
                 vote_proposal_target = (anchor, merged,
                                         sorted({c["engine"] for c in valid}))
 
+        attempted = set()
         for cand in valid:
             text = cand["text"]
             flags, proposals, evidence = [], [], []
@@ -326,7 +376,7 @@ def verify_regions(recognition_result, options=None, reread=None,
                     applied += 1
 
             # Re-read ảnh bằng engine khác — bằng chứng duy nhất cho verified
-            if reread is not None:
+            if reread is not None and not options.lean:
                 buffer = (buffers or {}).get(cand["variant_ref"])
                 outcome = reread(cand, buffer)
                 if outcome is not None:
@@ -388,11 +438,36 @@ def verify_regions(recognition_result, options=None, reread=None,
                                 reason=f"Re-read khác nhưng gate từ chối ({gate}) — "
                                        "giữ nguyên văn, cần review."))
 
+            focused = None
+            needs_focus = not options.lean or (text.strip().isdecimal()
+                            and conflict and all(t.isdecimal() for t in nfc_texts))
+            if (needs_focus and use_focus and reread and focus_budget and text not in attempted
+                    and (conflict or not evidence)
+                    and (not conflict or text.strip().isdecimal())
+                    and (not proposals or "reread_rejected" in flags)
+                    and not (set(flags) & (_DISQUALIFIERS - {"candidate_conflict", "reread_rejected"}))):
+                original = buffers.get(region_key + "/original")
+                if original is not None:
+                    attempted.add(text)
+                    focus_budget -= 1
+                    def retry(candidate, image):
+                        if "focused_reread_attempted" not in flags:
+                            flags.append("focused_reread_attempted")
+                        totals["rereads"] += 1
+                        return reread(candidate, image)
+
+                    focused = _focused_reread(cand, original, nfc_texts, retry)
+                    if focused:
+                        totals["reread_confirmed"] += 1
+                        evidence.append(Evidence(EVIDENCE_REREAD, f"{focused}:{region_key}/original:focus", "image"))
+                        flags.append("focused_reread_confirmed")
+                        gates_run.add(GATE_CROSS_ENGINE_REREAD)
+
             # Verdict
             verified_proposal = any(p.state_after == STATUS_VERIFIED for p in proposals)
             confirmed = any(e.kind == EVIDENCE_REREAD for e in evidence)
             disqualifiers = sorted(set(flags) & _DISQUALIFIERS)
-            if (verified_proposal or confirmed) and "candidate_conflict" not in flags:
+            if focused or ((verified_proposal or confirmed) and "candidate_conflict" not in flags):
                 status = STATUS_VERIFIED
             elif disqualifiers:
                 status = STATUS_UNRESOLVED
@@ -437,6 +512,7 @@ def verify_regions(recognition_result, options=None, reread=None,
         f"unresolved={counts[STATUS_UNRESOLVED]} proposals={totals['proposals']} "
         f"rereads={totals['rereads']} confirmed={totals['reread_confirmed']}",
         {"conflicts": totals["conflicts"], "protected_tokens": totals["protected"],
+         "rereads": totals["rereads"], "lean": options.lean,
          "skipped_empty": totals["skipped_empty"],
          "verification_version": "aero-recognition-verify-08"}))
     return VerificationResult(state.value, image_sha, frame_id,

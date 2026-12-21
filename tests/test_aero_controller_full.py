@@ -74,6 +74,19 @@ def make_verified(statuses=None):
         for st in (statuses.get(rid, "inferred"),)]}
 
 
+def make_multi_engine_recognized(texts=None):
+    """make_recognized + thêm candidate engine thứ hai (cùng text) cho mỗi
+    region — world thực tế có ≥2 engine đọc; R4: đồng thuận engine là bằng
+    chứng để accepted (một lượt đọc đơn lẻ ⇒ review_required)."""
+    rec = make_recognized(texts)
+    extra = []
+    for c in rec["candidates"]:
+        extra.append(dict(c, rec_id=c["rec_id"] + "b", engine="paddle_rec",
+                          variant_ref=c["variant_ref"] + "/upscale"))
+    rec["candidates"] = list(rec["candidates"]) + extra
+    return rec
+
+
 def make_recovery(candidates=(), state="success", signals=()):
     return {"state": state, "image_sha256": "sha-test", "frame_id": 0,
             "signals": signals,
@@ -157,7 +170,8 @@ class StageRoutingTests(unittest.TestCase):
         self.assertEqual(chain, [
             ("INIT", "RECONSTRUCTED"), ("RECONSTRUCTED", "RECOGNIZED"),
             ("RECOGNIZED", "VERIFIED"), ("VERIFIED", "RECOVERING"),
-            ("RECOVERING", "LAYOUTED"), ("LAYOUTED", "FINALIZED")])
+            ("RECOVERING", "DECIDED"), ("DECIDED", "LAYOUTED"),
+            ("LAYOUTED", "FINALIZED")])
 
     def test_rows_from_all_stages(self):
         res, _ = self._run()
@@ -169,11 +183,17 @@ class StageRoutingTests(unittest.TestCase):
                                      "review_required"})
 
     def test_verify_disabled(self):
-        res, _ = self._run(options=ControllerOptions(run_verify=False))
+        res = run_ocr("dummy.png", prepared=make_prepared(),
+                      recognize_fn=lambda *a, **k: make_multi_engine_recognized(),
+                      verify_fn=lambda *a, **k: None,
+                      recover_fn=lambda *a, **k: make_recovery(),
+                      options=ControllerOptions(run_verify=False))
         self.assertEqual(res.report["stages"]["verification"]["state"], "skipped")
         self.assertIn("run_verify=False",
                       res.report["stages"]["verification"]["reason"])
         self.assertNotIn("VERIFIED", [t["to"] for t in res.transitions])
+        # R4: accepted cần đồng thuận engine — fake 2 engine cùng text cho
+        # decision accepted ⇒ row observed kể cả khi verification bị tắt.
         self.assertTrue(all(r["state"] == "observed" for r in res.rows
                             if r["provenance"]["source"] == "recognition"))
 
@@ -236,11 +256,13 @@ class StageRoutingTests(unittest.TestCase):
         def bad_verify(*a, **k):
             raise RuntimeError("verify down")
         res = run_ocr("dummy.png", prepared=make_prepared(),
-                      recognize_fn=lambda *a, **k: make_recognized(),
+                      recognize_fn=lambda *a, **k: make_multi_engine_recognized(),
                       verify_fn=bad_verify,
                       recover_fn=lambda *a, **k: make_recovery())
         self.assertEqual(res.state, "partial")
         self.assertTrue(any(e.code == "verification_stage_error" for e in res.events))
+        # verification lỗi ⇒ decision vẫn chạy trên ứng viên recognition;
+        # đồng thuận engine (2 engine) ⇒ accepted ⇒ row observed.
         self.assertTrue(all(r["state"] == "observed" for r in res.rows))
 
 
@@ -346,7 +368,13 @@ class RecoveryIntegrationTests(unittest.TestCase):
         # reverify resolve buffer qua payload["_reverify_buffers"]
         self.assertIn("original:r1/original", seen["buffers"])
         row = next(r for r in res.rows if r["provenance"]["source"] == "recovery")
-        self.assertEqual(row["state"], "verified")
+        self.assertEqual(row["provenance"]["candidate_id"], "rec-100")
+        # R2/R5: rec-001 (verified Phase 08) và recovery rec-100 (verified
+        # reverify) cùng đọc MỘT region với text mâu thuẫn ⇒
+        # multiple_verified_conflict — recovery row review_required, không
+        # phát hành verified mâu thuẫn; decision là thẩm quyền cuối.
+        self.assertEqual(row["state"], "review_required")
+        self.assertIn("decision_conflict", row["flags"])
 
     def test_reverify_unavailable_without_adapters_or_verify_fn(self):
         captured = {}
@@ -373,7 +401,12 @@ class RecoveryIntegrationTests(unittest.TestCase):
                       recover_fn=lambda *a, **k: make_recovery((REC_CAND,)))
         row = next(r for r in res.rows if r["provenance"]["source"] == "recovery")
         self.assertEqual(row["text"], "Recovered text")
-        self.assertEqual(row["state"], "inferred")
+        # R5: recovery đi qua decision engine — decision đã CHỌN ứng viên
+        # recognition (rec-001 verified) ⇒ recovery inferred không được chọn,
+        # không phát hành final: review_required + decision_not_selected.
+        self.assertEqual(row["state"], "review_required")
+        self.assertIn("decision_not_selected", row["flags"])
+        self.assertEqual(row["provenance"]["decision"]["state"], "verified")
         self.assertIn("recovery_candidate", row["flags"])
         self.assertIn("heuristic_uncalibrated", row["flags"])
         self.assertEqual(row["provenance"]["method"], "variants")

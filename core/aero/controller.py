@@ -20,7 +20,7 @@ stage boundary, bảo vệ text đã verified và reading order hình học
 (UNCALIBRATED). Xem DECISION_LOG C36.
 """
 from __future__ import annotations
-import unicodedata
+from core.aero.regions.dedup import suppress_duplicates
 
 import hashlib
 import time
@@ -332,6 +332,28 @@ def _tdict(x):
     return x
 
 
+def _recovery_feed(recovery_result):
+    """R5: danh sách ứng viên recovery đưa qua Decision Engine (KHÔNG tự phát
+    hành row). rec_id deterministic theo thứ tự candidate trong báo cáo
+    recovery — dùng chung giữa decision stage và build_rows."""
+    out = []
+    if recovery_result is None:
+        return out
+    all_cands = (_get(_get(recovery_result, "missing_text_report"),
+                      "recovery_candidates", ()) or ())
+    for i, rc in enumerate(all_cands):
+        state = str(_get(rc, "state", "") or "")
+        if state not in ("verified", "inferred"):
+            continue
+        rid = str(_get(rc, "candidate_id", "") or "") \
+            or f"recovery:{_get(rc, 'signal_id', '') or 'sig'}:{i}"
+        out.append({"rec_id": rid, "idx": i, "candidate": rc,
+                    "region": _get(rc, "region", None),
+                    "text": str(_get(rc, "text", "") or ""),
+                    "state": state, "engine": _get(rc, "engine", None)})
+    return out
+
+
 def _cancel_requested(cancel) -> bool:
     """Duck-typing cancel: object có `.is_set()` | callable | truthy scalar."""
     if cancel is None:
@@ -372,6 +394,7 @@ class ControllerOptions:
 
     run_verify: bool = True
     run_recovery: bool = True
+    run_decision: bool = True      # AERO V3 — Final Decision Engine (stage sau recovery)
     run_layout: bool = True
     global_budgets: GlobalBudgets | None = None
     layout_options: "object | None" = None   # LayoutOptions | None
@@ -379,6 +402,7 @@ class ControllerOptions:
     def to_dict(self):
         return {"run_verify": self.run_verify,
                 "run_recovery": self.run_recovery,
+                "run_decision": self.run_decision,
                 "run_layout": self.run_layout,
                 "global_budgets": self.global_budgets.to_dict()
                                  if self.global_budgets is not None else None,
@@ -396,7 +420,12 @@ class ControllerResult:
     agreement_group, confidence_raw, bbox, coordinate_space="image_pixels"
     (pixel ảnh nguồn TRƯỚC EXIF — provenance Phase 06), alternatives
     (proposals Phase 08 — KHÔNG tự áp dụng), provenance
-    (source=recognition|recovery + ids/evidence), flags}."""
+    (source=recognition|recovery + ids/evidence + decision V3), flags}.
+
+    AERO V3: `decision` = report của Final Decision Engine (None nếu stage
+    skipped/lỗi); `unresolved` = tuple[dict] vùng chưa đủ bằng chứng (bbox,
+    candidates, reason) — KHÔNG mất dữ liệu, dùng cho aero_unresolved.jsonl.
+    """
 
     state: str            # ProcessingState value
     rows: tuple           # tuple[dict] — final ordered rows
@@ -404,6 +433,8 @@ class ControllerResult:
     evidence_pack: dict   # B.4 — metadata-only mặc định (Amendment 7)
     events: tuple         # tuple[AeroEvent]
     transitions: tuple    # tuple[dict] — state machine log {from,to,stage,reason,latency_ms?}
+    decision: dict | None = None   # report decision engine (AERO V3)
+    unresolved: tuple = ()         # tuple[dict] — vùng conflict/unresolved (AERO V3)
 
     def to_dict(self):
         return {"controller_version": CONTROLLER_VERSION,
@@ -412,7 +443,9 @@ class ControllerResult:
                 "report": self.report,
                 "evidence_pack": self.evidence_pack,
                 "events": [e.to_dict() for e in self.events],
-                "transitions": [dict(t) for t in self.transitions]}
+                "transitions": [dict(t) for t in self.transitions],
+                "decision": self.decision,
+                "unresolved": [dict(u) for u in self.unresolved]}
 
 
 def run_ocr(path, config: AeroConfig | None = None, *,
@@ -420,6 +453,7 @@ def run_ocr(path, config: AeroConfig | None = None, *,
             preprocessing_config=None,
             recognition_options=None, recognition_budget=None,
             verify_options=None, recovery_options=None,
+            decision_options=None,
             adapters=None, det_adapters=None, source_array=None,
             cache=None, gap_hints=(), cancel=None,
             prepared=None, recognize_fn=None, verify_fn=None, recover_fn=None,
@@ -475,6 +509,8 @@ def run_ocr(path, config: AeroConfig | None = None, *,
     recognized = None
     verified = None
     recovery = None
+    decision = None
+    rec_feed = []   # R5: ứng viên recovery qua decision engine (xem _recovery_feed)
     degraded = False
     partial = False
     pixels_used = None
@@ -578,18 +614,45 @@ def run_ocr(path, config: AeroConfig | None = None, *,
         return None
 
     def build_rows():
-        """Rows từ recognized (consensus theo region) + recovery candidates
-        (verified/inferred — review_required là gap, KHÔNG phải row). Text
-        NGUYÊN VĂN; proposals chỉ vào `alternatives`; trùng (region, text) bị
-        suppress kèm event."""
+        """Rows từ recognized (decision engine chọn ứng viên theo bằng chứng)
+        + recovery candidates qua decision (R5). Cluster R1: region thành viên
+        không phát hành row riêng. Text NGUYÊN VĂN; proposals chỉ vào
+        `alternatives`; trùng (region, text) bị suppress kèm event."""
         if recognized is None:
             return []
         cands = {str(_get(c, "rec_id", "")): c
                  for c in (_get(recognized, "candidates", ()) or ())}
+        # R5: ứng viên recovery cũng là ứng viên hợp lệ để decision chọn.
+        for rcv in rec_feed:
+            cands.setdefault(rcv["rec_id"], {
+                "rec_id": rcv["rec_id"], "region": rcv["region"],
+                "engine": rcv["engine"], "text": rcv["text"],
+                "confidence_raw": None, "variant_ref": "",
+                "agreement_group": None, "source": "recovery"})
         ver_by_id = {}
         if verified is not None:
             for v in (_get(verified, "verifications", ()) or ()):
                 ver_by_id[str(_get(v, "rec_id", ""))] = v
+        decisions_by_region = {}
+        if decision is not None:
+            for d in (_get(decision, "decisions", ()) or ()):
+                rk = str(_get(d, "region", "") or "")
+                if rk:
+                    decisions_by_region[rk] = d
+        # R1: cluster region — thành viên không phát hành row riêng (trùng
+        # detection); dữ liệu ứng viên được bảo toàn trong decision cluster.
+        clusters = _get(_get(decision, "report", None), "clusters", None) or {}
+        attempted_regions = {
+            str(_get(u, "region", "")) for u in (_get(decision, "unresolved", ()) or ())
+            if _get(u, "reread_attempted", False)
+        }
+        member_to_primary = {}
+        primary_members = {}
+        for primary, members in clusters.items():
+            primary_members[str(primary)] = list(members)
+            for m in members:
+                if str(m) != str(primary):
+                    member_to_primary[str(m)] = str(primary)
         rows: list = []
         seq = 0
         for rs in (_get(recognized, "regions", ()) or ()):
@@ -598,8 +661,37 @@ def run_ocr(path, config: AeroConfig | None = None, *,
             if str(_get(rs, "status", "") or "") != "recognized" \
                     or cid is None or str(cid) not in cands:
                 continue
-            c = cands[str(cid)]
-            v = ver_by_id.get(str(cid))
+            if region in member_to_primary:
+                ev("region_cluster_merged",
+                   f"Region '{region}' gộp vào cluster '{member_to_primary[region]}' "
+                   f"(R1 — duplicate detection cùng vùng chữ) — không phát hành "
+                   f"row trùng; ứng viên của region được bảo toàn trong "
+                   f"decision của cluster.",
+                   {"region": region, "primary": member_to_primary[region]})
+                continue
+            # AERO V3 decision engine: chọn ứng viên theo bằng chứng (thay
+            # consensus neutral khi có phân xử); conflict/unresolved ⇒ row
+            # review_required + provenance.decision (không mất dữ liệu).
+            d = decisions_by_region.get(region)
+            chosen = str(cid)
+            decision_info = None
+            if d is not None:
+                sel = _get(d, "selected_rec_id", None)
+                if sel is not None and str(sel) in cands:
+                    chosen = str(sel)
+                decision_info = {
+                    "state": str(_get(d, "state", "") or ""),
+                    "classification": _get(d, "classification"),
+                    "reason": _get(d, "reason"),
+                    "selected_rec_id": sel,
+                    "reread_attempted": region in attempted_regions,
+                    "candidates": [dict(c)
+                                   for c in (_get(d, "candidates", ()) or ())],
+                    "disputed": [dict(x)
+                                 for x in (_get(d, "disputed", ()) or ())],
+                }
+            c = cands[chosen]
+            v = ver_by_id.get(chosen)
             alt_list: list = []
             if v is None:
                 rstate, vflags, vstatus = "observed", (), None
@@ -611,6 +703,22 @@ def run_ocr(path, config: AeroConfig | None = None, *,
                 alt_list.extend(_tdict(p)
                                 for p in (_get(v, "proposals", ()) or ()))
                 vstatus = st
+            if decision_info is not None:
+                dstate = decision_info["state"]
+                flag = {"conflict": "decision_conflict",
+                        "unresolved": "decision_unresolved",
+                        "verified": "decision_verified",
+                        "accepted": "decision_accepted",
+                        "searchable": "decision_searchable"}.get(dstate)
+                if flag and flag not in vflags:
+                    vflags = tuple(vflags) + (flag,)
+                # R2: trạng thái row THEO quyết định mới của decision engine —
+                # trạng thái verification cũ không ghi đè quyết định.
+                rstate = {"verified": "verified",
+                          "accepted": "observed",
+                          "searchable": "searchable",
+                          "deferred": "deferred"}.get(dstate,
+                                                      "review_required")
             # Language routing: text first-pass bị thay bằng engine routed vẫn
             # được bảo toàn — vào alternatives của row (evidence preserved, D13).
             for fid in tuple(_get(rs, "routed_from", ()) or ()):
@@ -626,6 +734,20 @@ def run_ocr(path, config: AeroConfig | None = None, *,
                         "gate": "language_routing",
                         "state_after": "observed",
                     })
+            # Decision engine đổi ứng viên so với consensus Phase 07 ⇒ giữ
+            # consensus cũ vào alternatives (evidence preserved, D13).
+            if chosen != str(cid):
+                old = cands[str(cid)]
+                alt_list.insert(0, {
+                    "proposal_id": f"decision-{cid}-{chosen}",
+                    "rec_id": str(cid),
+                    "before": str(_get(old, "text", "") or ""),
+                    "proposed_text": str(_get(c, "text", "") or ""),
+                    "evidence": [{"kind": "decision_engine",
+                                  "ref": str(_get(d, "reason", "") or "")}],
+                    "gate": "decision_engine",
+                    "state_after": rstate,
+                })
             rows.append({
                 "_seq": seq, "_layout_key": region or None,
                 "region": region or None,
@@ -637,13 +759,20 @@ def run_ocr(path, config: AeroConfig | None = None, *,
                 "bbox": region_bbox(region),
                 "coordinate_space": "image_pixels",
                 "alternatives": tuple(alt_list),
-                "provenance": {"source": "recognition", "rec_id": str(cid),
+                "provenance": {"source": "recognition", "rec_id": chosen,
                                "variant_ref": _get(c, "variant_ref"),
-                               "verification_status": vstatus},
+                               "verification_status": vstatus,
+                               **({"decision": decision_info}
+                                  if decision_info is not None else {}),
+                               **({"cluster_members": [
+                                      {"region": m, "bbox": region_bbox(m)}
+                                      for m in primary_members[region]
+                                      if m != region]}
+                                  if primary_members.get(region) else {})},
                 "flags": list(vflags),
             })
             seq += 1
-        # --- recovery rows (thêm có kiểm soát, không đè recognition) ---------
+        # --- recovery rows (R5: qua decision engine — không tự phát hành) ----
         if recovery is not None:
             seen = {(r["region"], r["text"].strip()) for r in rows}
             sig_box = {}
@@ -651,8 +780,8 @@ def run_ocr(path, config: AeroConfig | None = None, *,
                 b = _get(sig, "box", None)
                 if b is not None:
                     sig_box[str(_get(sig, "signal_id", ""))] = tuple(b)
-            for rc in (_get(_get(recovery, "missing_text_report"),
-                            "recovery_candidates", ()) or ()):
+            for i, rc in enumerate(_get(_get(recovery, "missing_text_report"),
+                                        "recovery_candidates", ()) or ()):
                 rstate = str(_get(rc, "state", "") or "")
                 if rstate not in ("verified", "inferred"):
                     continue
@@ -666,6 +795,42 @@ def run_ocr(path, config: AeroConfig | None = None, *,
                        detail={"candidate_id": _get(rc, "candidate_id")})
                     continue
                 seen.add(key)
+                # rid PHẢI khớp công thức trong _recovery_feed (cùng idx).
+                rid = str(_get(rc, "candidate_id", "") or "") \
+                    or f"recovery:{_get(rc, 'signal_id', '') or 'sig'}:{i}"
+                rk = region or f"recovery:{rid}"
+                # cluster R1: region thành viên dùng decision của primary.
+                d = decisions_by_region.get(rk) \
+                    or decisions_by_region.get(member_to_primary.get(rk, rk))
+                rflags = ["recovery_candidate", "heuristic_uncalibrated"]
+                decision_info = None
+                if d is not None:
+                    dstate = str(_get(d, "state", "") or "")
+                    sel = _get(d, "selected_rec_id", None)
+                    decision_info = {
+                        "state": dstate,
+                        "classification": _get(d, "classification"),
+                        "reason": _get(d, "reason"),
+                        "selected_rec_id": sel,
+                        "candidates": [dict(c)
+                                       for c in (_get(d, "candidates", ()) or ())],
+                        "disputed": [dict(x)
+                                     for x in (_get(d, "disputed", ()) or ())],
+                    }
+                    if sel is not None and str(sel) == rid \
+                            and dstate in ("verified", "accepted"):
+                        # R5: recovery được decision CHỌN có bằng chứng —
+                        # trạng thái row theo quyết định (không dùng state cũ).
+                        rstate = "verified" if dstate == "verified" else "observed"
+                        rflags.append("decision_selected")
+                    else:
+                        # chưa chắc chắn ⇒ KHÔNG phát hành final — review,
+                        # dữ liệu bảo toàn qua provenance.decision (R6).
+                        rstate = "review_required"
+                        rflags.append(
+                            {"unresolved": "decision_unresolved",
+                             "conflict": "decision_conflict"}.get(
+                                 dstate, "decision_not_selected"))
                 bbox = region_bbox(region) if region else None
                 if bbox is None:
                     bbox = sig_box.get(str(_get(rc, "signal_id", "")))
@@ -683,12 +848,15 @@ def run_ocr(path, config: AeroConfig | None = None, *,
                     "provenance": {
                         "source": "recovery",
                         "candidate_id": _get(rc, "candidate_id"),
+                        "rec_id": rid,
                         "signal_id": _get(rc, "signal_id"),
                         "method": _get(rc, "method"),
                         "grounding": _get(rc, "grounding"),
                         "evidence": list(_get(rc, "evidence", ()) or ()),
-                        "note": _get(rc, "confidence_note")},
-                    "flags": ["recovery_candidate", "heuristic_uncalibrated"],
+                        "note": _get(rc, "confidence_note"),
+                        **({"decision": decision_info}
+                           if decision_info is not None else {})},
+                    "flags": rflags,
                 })
                 seq += 1
         # --- final verification pass (spec §5): presence + garbage ------------
@@ -720,9 +888,10 @@ def run_ocr(path, config: AeroConfig | None = None, *,
             rows.sort(key=lambda r: (order_index.get(r["_layout_key"],
                                                       len(order_index)),
                                      r["_seq"]))
-        return _finalize_rows(rows)
+        return _finalize_rows(rows, getattr(recognition_options, "output_minimum", 0.0))
 
-    def build_result(state_value, rows_out, notes=()):
+    def build_result(state_value, rows_out, notes=(), decision=None,
+                     unresolved=()):
         image_sha, frame_id = _identity()
         rows_by_state = {}
         for r in rows_out:
@@ -735,6 +904,8 @@ def run_ocr(path, config: AeroConfig | None = None, *,
             "stages": stage_reports,
             "rows_total": len(rows_out),
             "rows_by_state": rows_by_state,
+            "decision": decision,
+            "unresolved": [dict(u) for u in (unresolved or ())],
             "global_budgets": gb.to_dict() if gb is not None else None,
             "budget_notes": list(budget_notes),
             "pixel_consumption": {
@@ -809,7 +980,9 @@ def run_ocr(path, config: AeroConfig | None = None, *,
             pack["final_rows_meta"] = rows_meta
             pack["content_policy"] = "metadata_only (Amendment 7: persist_content=False)"
         return ControllerResult(state_value, tuple(rows_out), report, pack,
-                                tuple(events), tuple(transitions))
+                                tuple(events), tuple(transitions),
+                                decision=decision,
+                                unresolved=tuple(unresolved or ()))
 
     def abort(stage_name, rows_built=None):
         transition(current, "ABORTED", stage_name,
@@ -1081,7 +1254,70 @@ def run_ocr(path, config: AeroConfig | None = None, *,
                 current = "RECOVERING"
     if recovery_skip:
         stage_reports["recovery"] = {"state": "skipped",
-                                     "reason": recovery_skip}
+                                      "reason": recovery_skip}
+
+    # R5: ứng viên recovery PHẢI đi qua decision engine (không bypass phát
+    # hành row) — build_rows dùng chung danh sách này (rec_id ổn định).
+    rec_feed = _recovery_feed(recovery)
+
+    # --- Stage: decision (AERO V3 — Final Decision Engine) -----------------------
+    # Phân xử ứng viên thành một kết quả có bằng chứng cho mỗi region; chạy
+    # sau recovery, trước layout. Lỗi/skip ⇒ rows giữ consensus Phase 07/08
+    # (hành vi cũ) — decision không bao giờ làm mất rows.
+    if options.run_decision:
+        act = boundary()
+        if act == "abort":
+            return abort("decision")
+        if act == "degrade":
+            degraded = True
+            stage_reports["decision"] = {
+                "state": "skipped",
+                "reason": "degraded — ngân sách thời gian advisory vượt"}
+            ev("decision_skipped_degraded",
+               "Ngân sách thời gian vượt — bỏ qua decision engine; rows giữ "
+               "consensus Phase 07/08.", EventLevel.WARNING)
+        else:
+            from core.aero.decision.engine import DecisionOptions, decide_regions
+            if decision_options is None:
+                decision_options = DecisionOptions()
+            bbox_map = {}
+            for rs in (_get(recognized, "regions", ()) or ()):
+                rk = str(_get(rs, "region", "") or "")
+                if rk and rk not in bbox_map:
+                    bbox_map[rk] = region_bbox(rk)
+            decision, dseconds, dexc = run_stage(
+                "decision",
+                lambda: decide_regions(recognized, verified,
+                                       region_bboxes=bbox_map,
+                                       options=decision_options,
+                                       recovery=rec_feed))
+            if dexc is not None:
+                partial = True
+                ev("decision_stage_error",
+                   f"Decision engine lỗi ({type(dexc).__name__}: {dexc}) — giữ "
+                   f"consensus Phase 07/08; không sửa text.", EventLevel.ERROR)
+                stage_reports["decision"] = {"state": "failed",
+                                             "error": str(dexc)}
+                decision = None
+            else:
+                merge_stage_events(decision)
+                drep = _get(decision, "report", None) or {}
+                stage_reports["decision"] = {
+                    "state": _get(decision, "state", None),
+                    "counts": _get(drep, "counts", None),
+                    "classifications": _get(drep, "classifications", None),
+                    "unresolved": _get(drep, "unresolved", None),
+                    "clusters": _get(drep, "clusters", None),
+                    "grouping": _get(drep, "grouping", None),
+                    "recovery": _get(drep, "recovery", None),
+                    "reread": _get(drep, "reread", None),
+                }
+                transition(current, "DECIDED", "decision",
+                           f"state={_get(decision, 'state', '')}", dseconds)
+                current = "DECIDED"
+    else:
+        stage_reports["decision"] = {"state": "skipped",
+                                     "reason": "run_decision=False"}
 
     # --- Rows + layout (tùy chọn) + finalize -----------------------------------
     rows_built = build_rows()
@@ -1145,29 +1381,19 @@ def run_ocr(path, config: AeroConfig | None = None, *,
     else:
         state_value = ProcessingState.SUCCESS.value
     transition(current, "FINALIZED", "finalize", f"state={state_value}", None)
-    return build_result(state_value, rows_out)
+    drep = _get(decision, "report", None) if decision is not None else None
+    dunres = tuple(_get(decision, "unresolved", ()) or ()) \
+        if decision is not None else ()
+    return build_result(state_value, rows_out, decision=drep,
+                        unresolved=dunres)
 
 
-def _finalize_rows(rows):
-    out = []
-    seen = {}
+def _finalize_rows(rows, minimum=0.0):
     for r in rows:
         r.pop("_seq", None)
         r.pop("_layout_key", None)
-        box = r.get("bbox")
-        if box and len(box) == 4 and box[2] > box[0] and box[3] > box[1]:
-            key = (tuple(box), unicodedata.normalize("NFC", r["text"]))
-            if key in seen:
-                index = seen[key]
-                kept = out[index]
-                if r["state"] == "verified" and kept["state"] != "verified":
-                    r["order"], r["row_id"] = index, kept["row_id"]
-                    out[index], kept, r = r, r, kept
-                kept["provenance"].setdefault("duplicates", []).append(dict(r))
-                continue
-            seen[key] = len(out)
-        i = len(out)
+    out = suppress_duplicates(rows, minimum)
+    for i, r in enumerate(out):
         r["order"] = i
         r["row_id"] = f"row-{i:03d}"
-        out.append(r)
     return out

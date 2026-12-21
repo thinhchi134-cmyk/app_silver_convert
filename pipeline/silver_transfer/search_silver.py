@@ -2,6 +2,7 @@
 Input JSONL and raw files are never modified. Python 3.11+.
 """
 import argparse
+import difflib
 import hashlib
 import json
 import re
@@ -40,7 +41,7 @@ def make_db(db):
     conn = sqlite3.connect(str(db))
     conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('CREATE TABLE assets (asset_id TEXT PRIMARY KEY, document_id TEXT, file_name TEXT, source_path TEXT, status TEXT, is_image INTEGER, title TEXT)')
-    conn.execute('CREATE TABLE chunks (chunk_key TEXT PRIMARY KEY, asset_id TEXT NOT NULL, page_number INTEGER, content TEXT NOT NULL)')
+    conn.execute('CREATE TABLE chunks (chunk_key TEXT PRIMARY KEY, asset_id TEXT NOT NULL, page_number INTEGER, content TEXT NOT NULL, state TEXT NOT NULL DEFAULT \'verified\')')
     conn.execute('CREATE VIRTUAL TABLE text_fts USING fts5(chunk_key UNINDEXED, file_name, title, content, tokenize="unicode61 remove_diacritics 2")')
     return conn
 
@@ -152,7 +153,7 @@ def main_build(args):
                 continue
             content = str(chunk.get('content') or '')[:args.max_chars]
             ck = f'{asset_id}:{i}'
-            conn.execute('INSERT INTO chunks VALUES (?,?,?,?)', (ck, asset_id, chunk.get('page_number'), content))
+            conn.execute('INSERT INTO chunks VALUES (?,?,?,?,?)', (ck, asset_id, chunk.get('page_number'), content, 'verified'))
             conn.execute('INSERT INTO text_fts VALUES (?,?,?,?)',
                          (ck, *(unicodedata.normalize('NFC', value) for value in (
                              filename, search_title, content))))
@@ -161,6 +162,37 @@ def main_build(args):
         if image_flag and path and status != 'HASH_MISMATCH':
             image_jobs.append((asset_id, path, filename))
         totals['assets'] += 1
+    # V4: ingest aero_search.jsonl (verified + searchable) — searchable
+    # không ghi đè nội dung verified trong Silver; nó vào index với state
+    # riêng để xếp hạng (verified cao hơn khi mức khớp tương đương).
+    if args.aero_search and args.aero_search.is_file():
+        assets_by_id = {r[0]: r for r in conn.execute(
+            'SELECT asset_id, document_id, file_name, title FROM assets')}
+        doc_to_asset = {r[1]: r[0] for r in assets_by_id.values()}
+        with args.aero_search.open('r', encoding='utf-8-sig') as fh:
+            for line_no, line in enumerate(fh, 1):
+                if not line.strip():
+                    continue
+                e = json.loads(line)
+                asset_id = doc_to_asset.get(str(e.get('document_id') or ''))
+                state = str(e.get('state') or 'verified')
+                if not asset_id or state not in ('verified', 'searchable'):
+                    totals['aero_unmatched' if not asset_id else
+                           'aero_bad_state'] += 1
+                    continue
+                _aid, _doc, file_name, title = assets_by_id[asset_id]
+                content = str(e.get('content') or '')[:args.max_chars]
+                if not content:
+                    continue
+                ck = f'{asset_id}:aero:{line_no}'
+                conn.execute('INSERT INTO chunks VALUES (?,?,?,?,?)',
+                             (ck, asset_id, e.get('page_number'), content,
+                              state))
+                conn.execute('INSERT INTO text_fts VALUES (?,?,?,?)',
+                             (ck, *(unicodedata.normalize('NFC', value)
+                                    for value in (file_name, title,
+                                                  content))))
+                totals[f'aero_{state}'] += 1
     conn.commit()
     conn.close()
     # Save image index separately. No image caption or duplicate file bytes are stored.
@@ -230,16 +262,38 @@ def main_search(args):
         words = re.findall(r'\w+', unicodedata.normalize('NFC', args.query), flags=re.UNICODE)
         if not words:
             raise SystemExit('Enter one or more search words')
-        expression = ' OR '.join('"' + w.replace('"','') + '"' for w in words)
+
+        def fold(word):
+            nfd = unicodedata.normalize('NFD', word.casefold())
+            return ''.join(c for c in nfd if not unicodedata.combining(c))
+
+        # Fuzzy chỉ cho từ ngữ thông thường (≥5 ký tự, không chứa chữ số);
+        # mã kỹ thuật luôn exact — không fuzzy lẫn HD100 với HD101.
+        vocab = set()
+        for (content,) in conn.execute('SELECT content FROM chunks'):
+            vocab.update(re.findall(r'[^\W\d_]{3,}', fold(content)))
+        vocab_list = sorted(vocab)
+        terms = []
+        for w in words:
+            terms.append(w)
+            if len(w) >= 5 and not any(ch.isdigit() for ch in w):
+                fw = fold(w)
+                for m in difflib.get_close_matches(fw, vocab_list, n=3, cutoff=0.85):
+                    if m != fw:
+                        terms.append(m)
+        expression = ' OR '.join('"' + t.replace('"', '') + '"' for t in terms)
         rows = conn.execute('''SELECT a.file_name, a.source_path, a.document_id, c.page_number,
+                            c.state,
                             snippet(text_fts, 3, '[', ']', '...', 15) AS preview,
                             bm25(text_fts) AS score
                             FROM text_fts JOIN chunks c ON c.chunk_key=text_fts.chunk_key
                             JOIN assets a ON a.asset_id=c.asset_id
-                            WHERE text_fts MATCH ? ORDER BY score LIMIT ?''', (expression,args.top)).fetchall()
+                            WHERE text_fts MATCH ?
+                            ORDER BY score + CASE c.state WHEN 'verified' THEN 0.0 ELSE 0.5 END
+                            LIMIT ?''', (expression, args.top)).fetchall()
         conn.close()
-        for n, (name,path,doc,page,preview,score) in enumerate(rows,1):
-            print(f'{n}. {name} | page={page} | document_id={doc} | BM25={score:.3f}')
+        for n, (name, path, doc, page, state, preview, score) in enumerate(rows, 1):
+            print(f'{n}. {name} | page={page} | document_id={doc} | state={state} | BM25={score:.3f}')
             print(f'   {path}\n   {preview[:240]}')
         if not rows: print('No keyword matches. Image-only content needs --mode image.')
         return
@@ -283,6 +337,7 @@ def main(argv=None):
     b.add_argument('--raw-root', required=True, type=Path)
     b.add_argument('--out', required=True, type=Path)
     b.add_argument('--images', action='store_true', help='Compute SigLIP2 image vectors; downloads model on first run')
+    b.add_argument('--aero-search', type=Path, default=None, help='Ingest aero_search.jsonl (verified+searchable) into the keyword index')
     b.add_argument('--device', choices=['auto','cpu','cuda'], default='auto')
     b.add_argument('--model', default=DEFAULT_MODEL)
     b.add_argument('--max-side', type=int, default=1536)

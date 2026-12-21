@@ -82,6 +82,43 @@ class RoutingStageTests(unittest.TestCase):
         return recognize_regions(self.prep, options or _opts(),
                                  budget or self.budget, adapters=adapters)
 
+    def test_lean_stops_on_agreement_and_respects_call_cap(self):
+        plan = {"r1/original": ("ok", "THANH KÉO")}
+        same = self._run(plan, plan, None, options=_opts(lean=True))
+        self.assertEqual([c.engine for c in same.candidates], ["fake_a", "fake_vi"])
+        split = self._run(plan, None, plan, options=_opts(lean=True))
+        self.assertEqual([c.engine for c in split.candidates], ["fake_a", "fake_vi", "fake_en"])
+        capped = self._run(plan, None, plan, options=_opts(lean=True),
+                           budget=RecognitionBudget(max_engine_calls_per_region=1))
+        self.assertEqual(len(capped.candidates), 1)
+
+    def test_lean_routes_dimensions_without_vietnamese_probe(self):
+        plan = {"r1/original": ("ok", "6300")}
+        result = self._run(plan, None, plan, options=_opts(lean=True))
+        self.assertEqual([c.engine for c in result.candidates], ["fake_a", "fake_en"])
+
+    def test_search_skips_numbers_but_confirms_codes(self):
+        from core.aero.decision.engine import DecisionOptions, decide_regions
+        # V4 search-oriented: số thuần ⇒ deferred; mã chữ+số có ≥2 engine độc
+        # lập đồng thuận literal ⇒ verified (không còn trạng thái accepted).
+        for value, count, state in [("1880", 1, "deferred"), ("1.880,5", 1, "deferred"),
+                                    ("HD100", 2, "verified"), ("Đ12", 2, "verified")]:
+            with self.subTest(value=value):
+                plan = {"r1/original": ("ok", value)}
+                result = self._run(plan, None, plan, options=_opts(lean=True, search_text_only=True))
+                self.assertEqual(len(result.candidates), count)
+                decision = decide_regions(result, None, options=DecisionOptions(lean=True, search_text_only=True))
+                self.assertEqual(decision.decisions[0].state, state)
+                self.assertFalse(decision.unresolved)
+
+    def test_lean_preserves_conflicting_dimensions(self):
+        from core.aero.decision.engine import DecisionOptions, decide_regions
+        result = self._run({"r1/original": ("ok", "6300", .99)}, None,
+                           {"r1/original": ("ok", "8300", .90)}, options=_opts(lean=True))
+        self.assertEqual({c.text for c in result.candidates}, {"6300", "8300"})
+        decision = decide_regions(result, None, options=DecisionOptions(lean=True))
+        self.assertIsNone(decision.decisions[0].selected_text)
+
     def test_app_keeps_first_read_for_digit_change_or_below_minimum(self):
         for text, score in [("Nhà 12", 0.99), ("Nhà 10", 0.72)]:
             with self.subTest(text=text):

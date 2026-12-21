@@ -50,6 +50,7 @@ STATUS_REJECTED = "rejected"
 
 RAW_ACCESS_ENGINE_FILTERED = "engine-filtered"
 RAW_ACCESS_RAW_PROBABILITY = "raw-probability"
+RAW_ACCESS_VLM_GROUND = "vlm-grounded"  # grounding VLM: box suy ra từ mô tả ảnh, không có score
 
 PASS_ROLE_PRIMARY = "primary"
 PASS_ROLE_SECONDARY = "secondary"
@@ -403,7 +404,7 @@ def build_candidate(engine: EngineDetections, index: int, score: float | None,
         engine_input_size=ident.input_size,
         engine_bbox=polygon_bbox(poly_in),
         score=score, score_semantics=score_semantics,
-        raw_access=RAW_ACCESS_ENGINE_FILTERED,
+        raw_access=detector_dict.get("raw_access") or RAW_ACCESS_ENGINE_FILTERED,
         normalized_polygon=norm, source_polygon=src,
         source_bbox=polygon_bbox(src) if src else None,
         transform_ref=tile_spec_dict["transform_chain"],

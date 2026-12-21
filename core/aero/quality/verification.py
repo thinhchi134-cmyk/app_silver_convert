@@ -73,6 +73,8 @@ class VerifyOptions:
     llm_calls: int = 0                     # Phase 08: luôn 0 (không LLM)
     enable_dictionary: bool = False
     enable_vote: bool = True
+    lean: bool = False
+    search_text_only: bool = False
 
     def to_dict(self) -> dict:
         return {"dictionary_path": self.dictionary_path,
@@ -80,6 +82,8 @@ class VerifyOptions:
                 "llm_calls": self.llm_calls,
                 "enable_dictionary": self.enable_dictionary,
                 "enable_vote": self.enable_vote,
+                "lean": self.lean,
+                "search_text_only": self.search_text_only,
                 "verify_version": VERIFY_VERSION}
 
 

@@ -176,6 +176,8 @@ class RecognitionOptions:
     upscale_first_height_px: float | None = None
     corroborate_letters: bool = False
     output_minimum: float = 0.0
+    lean: bool = False
+    search_text_only: bool = False
 
     def __post_init__(self):
         if self.policy not in REC_POLICIES:

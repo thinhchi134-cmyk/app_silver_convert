@@ -40,7 +40,10 @@ class PreflightTests(unittest.TestCase):
     def test_default_registry_and_missing_checkpoint(self):
         with patch('core.aero.regions.detectors._ADAPTER_REGISTRY', {}):
             self.assertIsInstance(create_detector('paddle_ppocr_det'), PaddlePPDetAdapter)
-            r = run_detection(self.path, detector_config=DetectorConfig(model_dir=str(self.path / 'missing')))
+            adapter = PaddlePPDetAdapter(DetectorConfig(model_dir=str(self.path / 'missing')))
+        r = run_detection(self.path,
+                          detector_config=DetectorConfig(model_dir=str(self.path / 'missing')),
+                          adapter=adapter)
         self.assertEqual(r.state, 'failed')
 
     def test_logo_boundary(self):

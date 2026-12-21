@@ -945,6 +945,9 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                 raw = chunk.get("content")
                 if not isinstance(raw, str):
                     continue
+                meta = chunk.get("provenance")
+                if isinstance(meta, dict) and meta.get("aero"):
+                    continue
                 nfc_changed += nfc(raw) != raw
                 provenance = chunk.get("provenance") or {}
                 if not isinstance(provenance, dict):

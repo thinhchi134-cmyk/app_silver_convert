@@ -197,6 +197,9 @@ def create_detector(name: str, config: DetectorConfig | None = None) -> BaseDete
     if name == 'paddle_ppocr_det' and name not in _ADAPTER_REGISTRY:
         from core.aero.regions import det_paddle_ppocr  # lazy registration; no model import
         _ADAPTER_REGISTRY[name] = det_paddle_ppocr.PaddlePPDetAdapter
+    if name == 'vlm_ground_det' and name not in _ADAPTER_REGISTRY:
+        from core.aero.regions import det_vlm_ground  # lazy registration; no model import
+        _ADAPTER_REGISTRY[name] = det_vlm_ground.VlmGroundDetAdapter
     cls = _ADAPTER_REGISTRY.get(name)
     if cls is None:
         raise DetectorInitError(

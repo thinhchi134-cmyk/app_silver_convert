@@ -738,8 +738,308 @@ Mechanism: larger DET scale + tile overlap → duplicate detections;
 interpolation softening → paddle drops diacritics; amplified noise →
 false-positive rows. Artifact: `data/verify/c42_bicubic4x_rows.json`.
 
-**Conclusion.** DPI is metadata (no effect); pixel interpolation — at crop
-or full-image level — does not recover unresolved strokes and actively
-harms digits, diacritics, and precision. The resolution wall on hatch
-background stands: the remaining candidate is hatch-aware texture
-suppression (C42 follow-up 1), not upscaling.
+**Conclusion.** DPI is metadata (no effect); pixel interpolation — at crop or
+full-image level — does not recover unresolved strokes and actively harms
+digits, diacritics, and precision. The resolution wall on hatch background
+stands: the remaining candidate is hatch-aware texture suppression (C42
+follow-up 1), not upscaling.
+
+## C44 — AERO V3: Final Decision Engine + Character Alignment + Cross-region support, implemented 21/12/2026 (chờ operator review)
+
+**Context.** Người dùng đưa "MASTER PROMPT — AERO V3: Adaptive Evidence-based
+Recognition OCR", ưu tiên: (1) Final Decision Engine, (2) Character
+Alignment, (3) Cross-region Validation, (4) Confidence Calibration. Audit
+cho thấy khoảng trống: `core/aero/` có imaging/regions/recognizers/quality
+nhưng KHÔNG có package decision; `aero_final.jsonl` xuất MỌI row kể cả
+`review_required`/conflict; không có `aero_unresolved.jsonl`; không có
+cross-region validation; confidence chưa hiệu chuẩn (A3).
+
+**Implemented.**
+
+1. Package mới `core/aero/decision/` (8 module): `alignment.py` — DP
+   unit-cost align ký tự/từ, lớp dễ nhầm đúng danh sách §8.1
+   {0,O,D},{1,I,l},{2,Z},{5,S},{6,8},{8,9},{8,B} CHỈ làm tín hiệu bằng chứng
+   (không bảng sửa ký tự); `char_diff`/`word_diff` phân loại
+   identical | diacritics_only | confusable_chars | structural.
+   `scoring.py` — weights visual .25 / engine_agreement .25 / stability .15 /
+   char_alignment .10 / geometry .10 / calibrated .10 / context .05;
+   calibrated LUÔN `None` (A3 — chưa có GT) → loại khỏi mẫu số, không bịa số.
+   `numeric.py`/`text.py`/`technical.py` — 3 arbiter theo classification;
+   `technical.py` dùng `verify_gates.protected_spans` (token bảo vệ: dimension
+   /identifier/formula/symbol). `crossregion.py` — support theo overlap +
+   height-ratio (≥0.7 / ≥0.85), CHỈ là note bằng chứng, không bao giờ chép
+   text giữa region. `engine.py` — `decide_regions`: group  ứng viên
+   TEXT GIỐNG NHAU (literal) trong region, representative theo
+   (support, engines, index); state = verified | accepted | conflict |
+   unresolved; classification = numeric | vietnamese_text | english_text |
+   technical_code | mixed.
+2. Luật phân xử (không từ điển, không fabricate, không majority-vote):
+   khác biệt STRUCTURAL (khác từ/co từ/dấu hiệu số/protected token) ⇒ CHỈ
+   verified re-read (Phase 08) giải được, nếu không → conflict
+   (`text_word_conflict`/`numeric_structure_conflict`/
+   `protected_token_conflict`); khác dấu/confusable ⇒ cần ≥
+   `min_distinct_engines` (default 2) engine ĐỘC LẬP cùng đọc MỘT phía
+   (technical còn cần stability ≥2 variant); nhiều phía đủ điều kiện ⇒ chấm
+   `final_score`, hòa điểm_exact ⇒ conflict `decision_score_tie`; nhiều group
+   verified ⇒ conflict `multiple_verified_conflict` (không chọn theo score).
+3. Controller: state machine thêm **DECIDED** sau RECOVERING
+   (RECOVERING→DECIDED→LAYOUTED); `ControllerOptions.run_decision` default
+   True; decision lỗi/skip ⇒ rows giữ nguyên consensus Phase 07/08 (decision
+   không bao giờ xóa row); conflict/unresolved ⇒ row `review_required` +
+   flags `decision_conflict`/`decision_unresolved` +
+   `provenance.aero.decision` (danh sách ứng viên đầy đủ); text được chọn
+   thay consensus ⇒ consensus cũ vào `alternatives` (gate `decision_engine`,
+   D13 evidence-preserved).
+4. Output chain: `compat.RowMapper` chuyển decision/unresolved vào
+   `provenance.aero`; `ocr_review.export_aero_content` LOẠI row có state ∈
+   `_AERO_UNRESOLVED_STATES = (review_required, conflict, unresolved)` khỏi
+   `aero_final.jsonl` (§14.3: final chỉ chứa reading được chọn, không xung
+   đột); hàm mới `export_aero_unresolved` ghi `aero_unresolved.jsonl`
+   {document_id, version_id, file_path, page_number, bbox, candidates,
+   reason, classification} — KHÔNG mất dữ liệu; wire vào `pipeline.py` cạnh
+   export `silver_base.jsonl`.
+5. `calibrated_confidence` giữ `null` mọi nơi (A3): weight term bị loại và
+   normalize lại; không gán confidence giả.
+
+**Evidence.** Suite **905/905 OK** (21/12/2026): 39 test mới
+`tests/test_aero_decision.py` (alignment, classification, scoring, 3 arbiter,
+crossregion, decide_regions deterministic + text bất biến, integration
+controller, RowMapper) + test transition/export cập nhật; 686 test aero
+gồm integration paddle/tesseract thật. E2E ảnh thật qua
+`LegacyCompatAdapter.image` (21/12/2026): (a) `P051.../01.Cad/1.jpg` —
+14 region: 2 accepted (numeric `1870`), 10 conflict, 2 unresolved;
+`THANH KÉO` (paddle) vs `THANH KẾO` (vietocr, mỗi phía 1 engine) ⇒
+`text_insufficient_engine_agreement` (đúng spec: cần ≥2 engine MỘT phía);
+(b) `P081.../ban do hien trang.jpg` — 48 rows: 3 verified, 22 unresolved
+(18 word conflict, 2 `protected_token_conflict` `=0.94` vs `-0.94`);
+(c) `P088.../WP_20140809_022.jpg` — 4/4 conflict. Chạy `run_ocr` trực tiếp
+(single-engine paddle): mọi single reading ⇒ accepted, không row nào mất.
+Ảnh benchmark người dùng nêu (`20141020_133445_HDR.jpg`, `Phoi
+canh KSVTau.jpg`) không có trong corpus local — dùng ảnh sanity-20 thay thế.
+
+**Behavior change (operator cần biết).** `aero_final.jsonl` SE SHRINK trên
+ảnh khó: row trước đây vẫn bị export cưỡng bức giờ nằm ở
+`aero_unresolved.jsonl` (thiết kế trung thực — không đoán). Rollback: tắt
+`ControllerOptions.run_decision` (hoặc AERO mặc định OFF theo C4) ⇒ hành vi
+cũ; riêng việc loại khỏi aero_final là cố định trong `ocr_review` (không có
+flag).
+
+**Open.** (1) Calibration chặn bởi GT (A3); (2) cross-region mới ở mức
+support-note (chưa có image-evidence/SSIM); (3) `min_distinct_engines=2`
+rất bảo thủ với run single-pass — có thể A/B trên corpus GT (rules 4.1,
+C11) khi operator duyệt; (4) chờ operator review + chạy benchmark thật.
+
+## C45 — AERO V3.1: group-trước-phân-xử + decision là thẩm quyền cuối (R1-R7), 21/12/2026 (implemented, chờ operator review)
+
+Master prompt V3.1 (operator 21/12/2026) — 7 yêu cầu: (R1) gom vùng chữ thực
+tế trước phân xử; (R2) decision engine là thẩm quyền cuối, trạng thái cũ không
+ghi đè; (R3) xung đột ⇒ re-read + disputed characters; (R4) bằng chứng ≠ số
+lượng ứng viên/variant; (R5) không mất dữ liệu — recovery qua decision;
+(R6) đồng bộ output (confidence trong unresolved); (R7) test ảnh thật
+before/after. Quyết định:
+
+1. **R1 grouping** (`core/aero/decision/grouping.py` mới): union-Find trên
+   cặp region có `overlap = inter/min(area) ≥ 0.6` VÀ cùng text (fold-equal
+   hoặc `skeleton_distance ≤ 2`); primary = region key nhỏ nhất
+   (deterministic). Chữ giống NHAU ở vị trí khác (không chồng lấn) ⇒ không
+   gộp; chồng lấn nhưng text không liên quan ⇒ không gộp +
+   `overlapping_different_text` note (review). Cluster ⇒ MỘT
+   `decide_regions` pass, ứng viên mọi member gộp vào một decision; row member
+   không phát hành — event `region_cluster_merged` +
+   `provenance.cluster_members` (kèm bbox) trên row primary. Dedup mức row
+   (`regions/dedup.py`, overlap ≥ 0.72) giữ nguyên làm safety net.
+2. **R2 row state theo decision**: build_rows map verified→`verified`,
+   accepted→`observed`, conflict/unresolved→`review_required`; bỏ nhánh
+   verification-override cũ cho row có decision (trước đây decision accepted
+   nhưng Phase 08 unresolved giữ row `review_required` và không reason —
+   mâu thuẫn trạng thái, nay nhất quán). Garbage final pass (D13) giữ nguyên
+   làm safety net. `run_decision=False` ⇒ hành vi V3.0 nguyên văn (rollback).
+3. **R3 disputed + reread tracking**: conflict/unresolved mang `disputed`
+   (text đối thủ, `char_positions` từ char_diff so với representative,
+   word/char kind, structural) — dữ liệu cho re-read cấp vùng + ký tự tranh
+   chấp; unresolved record + event `conflict_without_reread` khi không có
+   bằng chứng `EVIDENCE_REREAD` cho ứng viên nào. Re-read mức crop ký tự
+   riêng: CHƯA làm (cần seam buffer word-level) — limitation đã ghi.
+4. **R4 evidence-based confidence**: single group chỉ accepted khi
+   `len(engines) ≥ min_distinct_engines` (đồng thuận engine độc lập) hoặc
+   verified re-read; một lượt đọc đơn lẻ ⇒ `unresolved
+   insufficient_evidence_single_candidate` (+event); group có ứng viên
+   Phase-08 unresolved ⇒ `single_reading_phase08_unresolved`. Term scoring
+   `preprocessing_stability` LUÔN loại (variant của cùng ảnh không phải bằng
+   chứng độc lập — trọng số normalize lại, không bịa).
+5. **R5 recovery qua decision**: `decide_regions(recovery=...)` — ứng viên
+   Phase 09 (verified/inferred) vào làm ứng viên thường nhưng `source
+   recovery` KHÔNG tính vào engine độc lập; region không recognized ⇒
+   decision tổng hợp `recovery:<rec_id>` (vẫn có trong decisions/unresolved).
+   `rec_stage`: trước đây routed dưới `output_minimum` bị VURT trước phân
+   xử — nay GIỮ làm candidate (cờ `below_output_minimum_kept`, first-pass
+   vẫn consensus, warning event `language_routing_below_output_minimum`);
+   digit-mismatch vẫn loại routed (C41 bảo vệ). Row recovery chỉ final khi
+   decision chọn (`decision_selected`), ngược lại `review_required` +
+   `decision_not_selected`/`decision_conflict`/`decision_unresolved` +
+   `provenance.decision` (không mất).
+6. **R6 output sync**: `export_aero_unresolved` — candidates giờ là object
+   `{text, confidence, engine}` (trước chỉ string), thêm `aero_state`,
+   `disputed`, `reread_attempted`; reading suspect bị `export_aero_content`
+   loại mà không ở trạng thái unresolved TRƯỚC ĐÂY BIẾN MẤT — nay ghi với
+   reason `suspect_reading_not_final`.
+7. **R7 before/after ảnh thật** (4 ảnh: cad 1/2/3.jpg +
+   20141020_133445_HDR.jpg; harness + artifacts `data/verify/aero_v3r7/`):
+   cad1 7 rows/0 final (không đổi), cad2 6/2 (không đổi), cad3 26/3 (không
+   đổi); HDR rows 373→349 (24 duplicate bị cluster gộp), final 37→46
+   (verified 36→45), unresolved 336→303, dup pairs 84→59, 209→196s.
+   **0 cặp dup trong row FINAL** ở cả hai leg; text lặp trong final
+   (`5400`×4, `220`×4, `100`×3...) đều khác vị trí (overlap 0.0 — hợp lệ,
+   không gộp). Suite **923/923 OK** (test grouping/disputed/reread/recovery/
+   export mới + cập nhật hợp đồng single-candidate).
+
+**Honesty (R7).** GT chỉ tồn tại cho `1.jpg` (8 nhãn, memory
+`aero-first-visual-gt-comparison`); `2.jpg`/`3.jpg`/HDR không có GT local ⇒
+chỉ đo được cấu trúc (rows/final/dups/time), không đo correct/wrong. CAD
+không đổi kết quả vì xung đột text từ V3.0 vẫn còn nguyên (đúng thiết kế:
+không đoán).
+
+**Behavior change (operator cần biết).** Ảnh CAD/scan mà mỗi vùng chỉ có một
+lượt đọc đơn lẻ giờ cho `aero_final.jsonl` RỖNG (mọi thứ sang unresolved)
+cho đến khi ≥2 engine đồng thuận hoặc re-read verified — chủ ý theo R4
+("confidence cao ≠ đúng"). Rollback: `ControllerOptions.run_decision=False`
+(hành vi V3.0) hoặc tắt AERO (C4).
+
+## C46 — AERO V4: Search-Oriented OCR (4 trạng thái + aero_search.jsonl), 21/12/2026 (implemented)
+
+Master prompt V4 (operator 21/12/2026): tổ chức lại quanh mục đích TÌM
+KIẾM — không ép mọi vùng vào nhị phân final/unresolved; mã có chữ cái được
+giữ; vùng chỉ số bỏ qua; confidence không phải thẩm quyền duy nhất; không
+đoán bằng từ điển/LLM; benchmark ảnh thật có keyword recall; báo cáo trung
+thực. Quyết định:
+
+1. **4 trạng thái decision** (`core/aero/decision/engine.py`):
+   - `verified`: re-read verified HOẶC ≥ `min_distinct_engines` engine độc
+     lập đồng thuận từng chữ HOẶC đồng thuận vị trí word (`search_label_
+     consensus` — chọn literal quan sát sạch nhất, KHÔNG ghép chuỗi mới);
+   - `searchable`: MỘT fold class duy nhất qua cổng chất lượng `_quality_ok`
+     (≥2 chữ cái, noise không chiếm ưu thế, calibrated conf ≥ 0.5) — phủ
+     đồng thuận đã normalize dấu/prefix và lượt đọc đơn lẻ chất lượng cao;
+   - `unresolved`: nhiều fold class không đồng thuận
+     (`search_multi_reading_conflict`), chất lượng không đủ, hoặc nhiều ứng
+     viên verified xung đột;
+   - `deferred`: không có chữ cái (gồm số thuần `1880`, `6300`) — giữ tọa độ
+     + kết quả thô trong `silver_base.jsonl`, loại khỏi mặt trận search.
+   Mã có chữ cái (`HD100`, `Đ12`, `A-001`) đối chiếu đầy đủ, KHÔNG fuzzy
+   (cấm `HD100`↔`HD101`).
+2. **Confidence không phải thẩm quyền duy nhất**: `calibrated_confidence`
+   theo engine (`ENGINE_CONF_BASE`: vietocr .80, tesseract .75, paddle .85);
+   trạng thái quyết bởi cấu trúc đồng thuận + cổng chất lượng, conf chỉ là
+   một input của `_quality_ok`. `fold_for_match` CHỈ dùng để so sánh — text
+   phát hành luôn là literal quan sát được.
+3. **Recognition** (`core/aero/compat.py`): VietOCR primary, Tesseract
+   fallback, Paddle Recognition opt-in `SILVER_AERO_PADDLE_REC=1` (detection
+   luôn Paddle); bundled→tesseract. Rollback decision:
+   `SILVER_AERO_SEARCH_TEXT_ONLY=0` ⇒ hành vi V3.1; `is_aero_final` không
+   đổi ⇒ `searchable` tự động không vào silver/handoff.
+4. **Output** (`core/processing/ocr_review.py`): `aero_search.jsonl` mới
+   (verified+searchable, `{document_id, region_id, content, state,
+   page_number, bbox}`); unresolved bỏ qua deferred+searchable;
+   `aero_final.jsonl` giữ hợp đồng cũ (chỉ verified+accepted).
+5. **Search index** (`pipeline/silver_transfer/search_silver.py`, `cli.py`,
+   `core/processing/pipeline.py`): `--aero-search` nạp `aero_search.jsonl`
+   (bảng chunks + cột `state`); search keyword: penalty trạng thái
+   `ORDER BY score + CASE state verified 0 ELSE 0.5`; fuzzy (difflib ≥ 0.85,
+   n=3) CHỈ cho token chữ ≥5 ký tự không số — mã exact-match.
+6. **Benchmark before/after** (harness `.opencode/tmp/aero_v4_bench.py`,
+   artifact `data/verify/aero_v4/bench_v4.json`; v4 = `SEARCH_TEXT_ONLY=1` +
+   `PADDLE_REC=0` (2 engine); legacy = `SEARCH_TEXT_ONLY=0` + `PADDLE_REC=1`
+   (3 engine) — cùng codebase, cách ly tầng decision/search + cấu hình
+   engine):
+
+   | ảnh | rows | final v4/legacy | search v4/legacy | unresolved v4/legacy | giây v4/legacy |
+   |---|---|---|---|---|---|
+   | cad 1.jpg | 7 | 1/2 | 5/0 | 1/5 | 14.4*/5.2 |
+   | cad 2.jpg | 6 | 1/2 | 2/0 | 2/4 | 4.9/4.5 |
+   | cad 3.jpg | 26 | 0/2 | 11/0 | 9/24 | 11.0/11.8 — recall **4/7 vs 0/7** |
+   | HDR | 563/566 | 12/19 | 38/0 | 333/547 (192 deferred) | **91.8/130.4** |
+   | LCM 1.pdf | 107 | 10/10 | 23/0 | 78/97 | 36.0/40.2 |
+
+   *cad1 v4 gồm warmup lượt đầu (nạp weights VietOCR). Suite **947/947 OK**
+   (13 test mới `tests/test_aero_v4_search.py` + cập nhật integration/
+   routing).
+
+**Honesty.** (a) GT chỉ có cho `1.jpg`; recall chỉ đo được trên 7 nhãn
+keyword của `3.jpg` (danh sách operator): V4 4/7 vs legacy 0/7. (b) 3 keyword
+miss (`khung nhôm`, `dây kéo`, `phòng ngủ`) là lỗi NHẬN DẠNG, không phải
+tầng decision: chữ CAD xoay bị đọc garbled (`KHUNG NHÔNG`, `PPHÒNG NGŨ` giữ
+`search_multi_reading_conflict`; `KHUNGNEDED`, `KHUNGHEOM` phát hành
+searchable nhưng không khớp query sạch), `dây kéo` không được detect.
+(c) HDR: final V4 GIẢM 19→12 (luật verified chặt hơn) nhưng mặt trận search
+bù bằng 38 searchable; 192 vùng chỉ-số chuyển deferred theo spec. (d)
+"legacy" ở đây là hành vi V3.1 trên codebase hiện tại (không phải V3.1 gốc
+paddle-primary). (e) rows HDR 563/566 lệch vì cấu hình engine khác nhau ⇒
+detection khác nhau.
+
+**Behavior change (operator cần biết).** Mặc định
+`SILVER_AERO_SEARCH_TEXT_ONLY=1`: app xuất thêm `aero_search.jsonl` và index
+nạp bằng `--aero-search`; row `searchable` không vào final/filled/handoff.
+Rollback: `SILVER_AERO_SEARCH_TEXT_ONLY=0` (hành vi V3.1) hoặc tắt AERO (C4);
+Paddle Recognition: `SILVER_AERO_PADDLE_REC=1`.
+
+## C47 — Gỡ PaddleOCR khỏi app path; detection chuyển sang VLM grounding (qwen3.5), 21/12/2026 (implemented)
+
+Chỉ thị operator (21/12/2026): "bỏ paddle OCR ra hoàn toàn khỏi app đi" +
+"hãy tìm tool khác để khoanh vùng chữ thay thế đi". Quyết định + bằng chứng:
+
+1. **Thay detector = VLM grounding Ollama local**
+   (`core/aero/regions/det_vlm_ground.py`, adapter mới `vlm_ground_det`;
+   `detect_stage.DEFAULT_ADAPTER`): mỗi tile gửi qwen3.5:4b (env
+   `SILVER_AERO_VLM_MODEL`), trả JSON `{lines:[{text, box 0-1000}]}` với
+   `format=schema`, `think: False` (BẮT BUỘC — thinking model thiếu cờ này
+   content trả rỗng), temp 0, num_predict 6000, cap cạnh dài 2048. Adapter
+   CHỈ lấy **box** (detection thuần) — text grounding bị bỏ, recognizer đọc
+   lại crop. Không có score ⇒ `score_available=False`, scores toàn None,
+   `raw_access="vlm-grounded"`.
+2. **Probe bằng chứng** (`.opencode/tmp/vlm_grounding_probe.py`, 21/12/2026):
+   - baogia: 4b+9b đều trả 41 box;
+   - 1.jpg: 4b localize 6/8 nhãn GT kể cả `THANH NHÔM ĐỨNG` dọc + `THANH
+     KÉO` đúng dấu — vùng paddle det miss / OCR đọc sai;
+   - 3.jpg: thấy `DÂY KÉO` (OCR miss hẳn) + số dọc `1000`;
+   - box lệch hệ thống ≤ ~6% chiều cao ảnh (overlay kiểm tra) ⇒ pad dư
+     (`pad_x=max(4, 0.3·bw)`, `pad_y=max(6, 0.5·bh)`); box suy biến bị bỏ
+     kèm warning;
+   - Tesseract TSV probe thay detector (`.opencode/tmp/tesseract_det_probe.
+     py`): baogia 35 dòng box tốt nhưng **cad1 chỉ 1 dòng** ⇒ loại.
+     CRAFT/DBNet-ONNX = lựa chọn nâng cấp (cần download weight một lần).
+3. **Phạm vi gỡ paddle (chỉ app path)**:
+   - `ocr_router.open_ocr`: mode `("tesseract", "google")`, mặc định
+     tesseract; nhánh PaddleReader gỡ (google giữ);
+   - `pipeline.py`: subprocess chỉ `--ocr tesseract`; in-process
+     `open_ocr("tesseract")`;
+   - `compat.py`: env `SILVER_AERO_PADDLE_REC` + nhánh paddle fallback gỡ;
+   - module paddle (`det_paddle_ppocr.py`, `rec_paddle.py`,
+     `core/ocr/paddle_engine.py`) + nhánh registry **giữ cho dev tools**
+     (không thuộc app); tools còn tham chiếu paddle (`tools/bench_ocr.py`,
+     `aero_bench.py`, `aero_detect/recover/recognize/controller
+     --primary paddle_rec`) sẽ lỗi nếu dùng — dọn sau khi operator duyệt.
+4. **Honesty candidate**: `build_candidate` trước đây hardcode
+   `raw_access="engine-filtered"`; nay lấy theo identity detector
+   (`detector_dict.get("raw_access") or engine-filtered`) — candidate báo
+   đúng `vlm-grounded`.
+5. **Suite 955/955 OK**: 8 test mới `tests/test_aero_vlm_det.py` (fake
+   Ollama, không gọi server thật); 3 test mode paddle trong
+   `test_ocr_no_marks` viết lại theo tesseract (ensemble/regions paddle-only
+   chết, hybrid tesseract+vietocr sống); `test_aero_preflight` truyền
+   tường minh `PaddlePPDetAdapter`; integration test không còn kỳ vọng
+   paddle_rec fallback.
+
+**Smoke e2e** (`.opencode/tmp/aero_det_smoke.py`, Ollama live): baogia
+`success` 64 candidate/93.5s (khớp 64 rows bench V4), 1.jpg `success`
+12 candidate/8.7s, 0 rejected, `raw_access=vlm-grounded`.
+
+**Honesty.** (a) Detection chậm hơn paddle det (mỗi tile một call Ollama;
+cache InferenceCache giảm chi phí chạy lại). (b) Legacy app path (non-AERO)
+giờ Tesseract-only — chất lượng tiếng Việt không paddle CHƯA benchmark.
+(c) Box grounding lệch hệ thống có thể kéo theo dòng kế bên khi pad —
+decision layer + recognizer xử lý. (d) `SILVER_AERO_PADDLE_REC` gỡ ⇒ không
+còn rollback về hành vi paddle từ app (chỉ qua dev tools / git).
+
+**Behavior change (operator cần biết).** AERO detection cần Ollama local +
+model vision; thiếu model ⇒ `DetectorInitError` tường minh, KHÔNG fallback
+im lặng sang engine khác.

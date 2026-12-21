@@ -50,7 +50,7 @@ from core.aero.imaging.tile_provider import TileProvider
 from core.aero.types import AeroConfig, AeroEvent, EventLevel, ProcessingState
 
 STAGE = "detection"
-DEFAULT_ADAPTER = "paddle_ppocr_det"
+DEFAULT_ADAPTER = "vlm_ground_det"
 
 
 def _ev(level: EventLevel, code: str, message: str, detail: dict | None = None) -> AeroEvent:

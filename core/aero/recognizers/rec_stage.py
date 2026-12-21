@@ -705,7 +705,61 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
         # còn lại => text của non-vi engine. Consensus cũ KHÔNG bị xoá: vẫn nằm
         # trong candidates, và RegionSummary.routed_from cho controller đưa text
         # cũ vào alternatives của row (evidence preserved).
-        if (options.language_routing and summary.status == "recognized"
+        if (options.search_text_only and grouped
+                and not any(ch.isalpha() for c in grouped for ch in c.text)):
+            # Keep the original crop reference, without a second OCR pass.
+            summary = replace(summary, reasons=summary.reasons + ("deferred_non_text",))
+        elif (options.lean and options.language_routing and summary.consensus_id
+                and not stop_global):
+            # One independent reading, then a tie-breaker only for disputed
+            # words. Numeric conflicts are checked against pixels by verify.
+            first = next(c for c in grouped if c.rec_id == summary.consensus_id)
+            var = next(v for v in region_variants if v.variant_id == first.variant_ref)
+            letters = sum(ch.isalpha() for ch in first.text) >= 2 and not _digits(first.text)
+            routes = ([options.routing_probe_engine, options.routing_nonvi_engine]
+                      if letters else [options.routing_nonvi_engine])
+            used = {c.engine for c in grouped}
+            calls = rung_index + 1
+            for name in routes:
+                if name in used:
+                    continue
+                if calls >= 3 or (per_region_cap is not None and calls >= per_region_cap):
+                    break
+                engine = engine_by_name.get(name) or route_engine(name)
+                if engine is None:
+                    continue
+                used.add(name)
+                calls += 1
+                image = None
+                if first.text.strip().isdecimal() and name == "tesseract_rec":
+                    from core.aero.imaging.preprocessing import focused_view
+                    # Preserve orientation corrections for vertical dimensions.
+                    source = buffers[var.variant_id]
+                    focused = (focused_view(source, True)
+                               if var.operation == "original" and source.shape[0] < 24
+                               and source.shape[1] > source.shape[0]
+                               else None)
+                    if focused is not None:
+                        image = focused[-1]
+                raw, status = route_run(engine, var, region_key, image)
+                if raw is None:
+                    continue
+                rid = sha256_json({"image": image_sha, "frame": frame_id,
+                                   "variant": var.variant_id, "engine": engine.engine_key,
+                                   "region": region_key, "rung": "lean"})[:24]
+                extra = RecCandidate(
+                    rec_id=rid, region=region_key, engine=name,
+                    model_card_version=engine.card.to_dict(), text=raw.text,
+                    confidence_raw=raw.confidence, confidence_calibrated=None,
+                    alignment={"vs_best": None, "method": ALIGNMENT_METHOD},
+                    agreement_group=None, variant_ref=var.variant_id,
+                    language_hint=detect_language(raw.text), seconds=raw.seconds,
+                    warnings=raw.warnings)
+                grouped = [*grouped, extra]
+                summary = replace(summary, candidate_ids=tuple(c.rec_id for c in grouped))
+                if unicodedata.normalize("NFC", raw.text.strip()) == unicodedata.normalize("NFC", first.text.strip()):
+                    break
+        elif (options.language_routing and summary.status == "recognized"
                 and summary.consensus_id is not None and not stop_global):
             cons = next((c for c in grouped if c.rec_id == summary.consensus_id), None)
             probe = route_engine(options.routing_probe_engine)
@@ -778,13 +832,27 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
                             r_engine, r_raw = nonvi, r_raw2
                         elif r_raw is None:
                             r_engine = None
-                if r_raw is not None and options.corroborate_letters and (
-                        _digits(r_raw.text) != _digits(cons.text)
-                        or (r_raw.confidence is not None and r_raw.confidence < options.output_minimum
-                            and (cons.confidence_raw is None or cons.confidence_raw >= options.output_minimum))):
-                    route_status = ("digit_mismatch" if _digits(r_raw.text) != _digits(cons.text)
-                                    else "below_output_minimum")
+                route_demoted = False
+                if r_raw is not None and options.corroborate_letters \
+                        and _digits(r_raw.text) != _digits(cons.text):
+                    # C41 digit-safe: chữ số là vùng không mơ hồ của ảnh
+                    # scan/CAD; probe sai số ⇒ loại candidate routed dưới
+                    # minimum ĐỂ BẢO VỆ digit (không đổi — first-pass tin hơn).
+                    route_status = "digit_mismatch"
                     r_raw = None
+                elif r_raw is not None and options.corroborate_letters \
+                        and r_raw.confidence is not None \
+                        and r_raw.confidence < options.output_minimum \
+                        and (cons.confidence_raw is None
+                             or cons.confidence_raw >= options.output_minimum):
+                    # R5: ứng viên routed dưới output_minimum KHÔNG bị vứt bỏ
+                    # trước phân xử — giữ làm candidate (kèm cờ, KHÔNG thành
+                    # consensus để RowMapper không mất row khi phát hành);
+                    # Decision Engine vẫn xét ứng viên này như mọi ứng viên.
+                    route_status = "below_output_minimum"
+                    route_demoted = True
+                    r_raw = replace(r_raw, warnings=tuple(r_raw.warnings)
+                                    + ("below_output_minimum_kept",))
                 if r_raw is not None:
                     rid = sha256_json({
                         "image": image_sha, "frame": frame_id, "region": region_key,
@@ -825,13 +893,29 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
                             "quyết định trạng thái cuối.",
                             {"region": region_key, "routed": r_raw.text,
                              "first_pass": cons.text}))
-                    if digit_mismatch:
+                    if digit_mismatch or route_demoted:
                         # C41 digit-safe: chữ số là vùng không mơ hồ của ảnh
                         # scan/CAD; probe sai số ⇒ first-pass đáng tin hơn.
-                        # Giữ consensus first-pass — routed chỉ còn candidate
-                        # + cờ guard, KHÔNG phát hành text probe.
+                        # R5: routed dưới output_minimum ⇒ giữ first-pass làm
+                        # consensus; routed chỉ còn candidate + cờ guard,
+                        # KHÔNG phát hành text probe (RowMapper sẽ lọc khi
+                        # xuất — nhưng ứng viên vẫn qua Decision Engine).
                         summary = replace(summary,
                                            reasons=summary.reasons + reasons)
+                        if route_demoted:
+                            summary = replace(
+                                summary, reasons=summary.reasons
+                                + ("below_output_minimum_routed_not_consensus",))
+                            events.append(_ev(
+                                EventLevel.WARNING,
+                                "language_routing_below_output_minimum",
+                                f"region '{region_key}': routed confidence "
+                                f"<'{options.output_minimum}' — giữ làm "
+                                f"candidate (không thành consensus); qua "
+                                f"Decision Engine + cổng phát hành legacy.",
+                                {"region": region_key,
+                                 "routed": r_raw.text[:40],
+                                 "confidence": r_raw.confidence}))
                     else:
                         summary = replace(summary, consensus_id=rid,
                                           routed_from=tuple([str(summary.consensus_id)]),
@@ -899,6 +983,7 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
                       f"candidates={len(candidates)} cache_hits={cache.hits} "
                       f"engine_calls={engine_calls}",
                       {"seconds": round(time.perf_counter() - t0, 4),
+                       "engine_calls": engine_calls, "lean": options.lean,
                        "recognition_version": "aero-recognition-07",
                        "cache": cache.stats()}))
     for adapter in own_adapters:

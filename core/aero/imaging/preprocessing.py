@@ -459,3 +459,31 @@ def preprocess(result,path,config=None,*,retain_buffers=True):
     if state=='success' and any(d.operation=='original' and d.status=='skipped' for d in decisions):
         state='partial'
     return finish(state,'verified')
+
+
+def focused_view(original, numeric):
+    """Return original grayscale pixels, enlarged view, scale and padded OCR input."""
+    import cv2
+    import numpy as np
+
+    if not isinstance(original, np.ndarray) or original.dtype != np.uint8:
+        return None
+    h, w = original.shape[:2]
+    if min(h, w) < 4 or h > 128 or w > 2048:
+        return None
+    gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY) if original.ndim == 3 else original
+    if gray.max().item() - gray.min().item() < 12:
+        return None
+    scale = min(4, max(1, 80 / h))
+    view = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    if numeric:
+        _, view = cv2.threshold(view, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        if view.mean() < 127:
+            view = 255 - view
+    else:
+        view = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 2)).apply(view)
+    view = cv2.cvtColor(view, cv2.COLOR_GRAY2RGB)
+
+    padded = cv2.copyMakeBorder(view, 12, 12, 12, 12, cv2.BORDER_CONSTANT,
+                                value=(255, 255, 255))
+    return gray, view, scale, padded
