@@ -1,0 +1,4 @@
+# Runtime only. Run separately: this index applies to the entire pip invocation.
+# Windows NVIDIA / CUDA 12.9. Verify driver and real inference after installation.
+--index-url https://www.paddlepaddle.org.cn/packages/stable/cu129/
+paddlepaddle-gpu==3.3.0

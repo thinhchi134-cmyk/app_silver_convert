@@ -712,7 +712,7 @@ def main(argv=None):
     parser.add_argument("--llm-limit", type=int, default=0,
                         help="Hạn mức lượt gọi Ollama mỗi lô (0 = không giới hạn).")
     parser.add_argument("--aero", action="store_true",
-                        help="Bật OCR engine AERO (V2) cho ảnh qua seam compat "
+                        help="Bật OCR engine AERO (V2) cho ảnh và trang PDF cần OCR qua seam compat "
                              "(SILVER_AERO_ENABLED=1 trong subprocess); mặc định TẮT — "
                              "legacy vẫn là đường chuẩn. Bundled runtime không bao giờ V2.")
     parser.add_argument("--font-agents", action="store_true",

@@ -3,10 +3,11 @@ import os
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import Qt, QUrl
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QHeaderView, QLabel, QLineEdit, QPushButton,
-    QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QHeaderView, QLabel,
+    QLayout, QLineEdit, QPushButton, QScrollArea, QSpinBox, QTableWidget,
+    QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from app.components.extension_report import ExtensionReport
@@ -58,9 +59,9 @@ class InputPage(Page):
         self.llm_model.setPlaceholderText("Mặc định qwen3.5:4b · hoặc nhập tên model local")
         self.llm_model.setEnabled(False)
         self.llm_fix.toggled.connect(self.llm_model.setEnabled)
-        self.aero = QCheckBox("OCR engine AERO (thử nghiệm) — đọc ảnh bằng pipeline V2")
-        self.aero.setToolTip("Opt-in seam compat AERO (SILVER_AERO_ENABLED=1) cho OCR ảnh; "
-                             "ảnh lỗi từng cái sẽ tự fallback về legacy. "
+        self.aero = QCheckBox("OCR engine AERO (thử nghiệm) — đọc ảnh và PDF bằng pipeline V2")
+        self.aero.setToolTip("Bật AERO cho ảnh và trang PDF cần OCR; "
+                             "PDF vẫn ưu tiên chữ có sẵn. Lỗi OCR sẽ tự fallback về legacy. "
                              "Tắt (mặc định) = legacy Tesseract/VietOCR.")
         self.font_fix = QCheckBox("Agent font: khôi phục chữ hỏng bảng mã cũ (VNI/TCVN3/SHX)")
         self.font_fix.setToolTip("Dò chữ hỏng font từ metadata DWG/PDF và mẫu tự động, rồi khôi phục về Unicode NFC. "
@@ -97,7 +98,35 @@ class InputPage(Page):
         self.test_limit.setRange(0, 2147483647)
         self.test_limit.setSpecialValueText("Toàn bộ tệp")
         test_hint = QLabel("Kết quả xem thử được lưu trong output.jsonl.")
-        form = self.form()
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setObjectName("inputScroll")
+        self.scroll.setStyleSheet(
+            "QScrollArea#inputScroll, QWidget#inputBody { background: white; border: none; }")
+        body = QWidget(objectName="inputBody")
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 12, 12)
+        body_layout.setSpacing(16)
+        body_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form.setVerticalSpacing(14)
+        form.setHorizontalSpacing(20)
+        body_layout.addLayout(form)
+        self.scroll.setWidget(body)
+        self.content.addWidget(self.scroll, 1)
+
+        def section(title):
+            label = QLabel(title)
+            label.setStyleSheet(
+                "font-size: 16px; font-weight: 600; color: #183653; "
+                "padding-top: 14px; padding-bottom: 6px;")
+            form.addRow(label)
+
+        section("Nguồn và template")
         report_button = QPushButton("Thống kê đuôi và xuất CSV chưa có bộ đọc")
         report_button.clicked.connect(self.extension_dialog.show)
         form.addRow("Kiểm kê nguồn", report_button)
@@ -109,6 +138,7 @@ class InputPage(Page):
         template_report.clicked.connect(self.show_template_report)
         form.addRow("", template_report)
         form.addRow("Mã dự án khi quét", self.project)
+        section("Công cụ và kiểm tra dữ liệu")
         form.addRow("ODA Converter", self.oda)
         form.addRow("Thư mục giải nén tạm", self.archive_temp_dir)
         self.verify_source = QCheckBox("Kiểm tra SHA-256 nguồn trước và sau khi chạy")
@@ -122,16 +152,18 @@ class InputPage(Page):
         default_hint.setWordWrap(True)
         default_hint.setOpenExternalLinks(True)
         form.addRow("", default_hint)
+        section("Nhận dạng văn bản (OCR)")
         form.addRow("Thiết bị OCR", self.device)
         form.addRow("Tesseract (tùy chọn)", self.tesseract)
         form.addRow("Ngôn ngữ Tesseract", self.tesseract_languages)
+        if os.environ.get("SILVER_BUNDLED_RUNTIME") != "1":
+            form.addRow("OCR engine AERO", self.aero)
+        section("AI và tùy chọn bổ sung")
         form.addRow("AI mô tả ảnh", self.vlm)
         form.addRow("Model Ollama", self.vlm_model)
         form.addRow("Ngân sách AI", self.vlm_mode)
         form.addRow("LLM sửa dấu OCR", self.llm_fix)
         form.addRow("Model LLM sửa dấu", self.llm_model)
-        if os.environ.get("SILVER_BUNDLED_RUNTIME") != "1":
-            form.addRow("OCR engine AERO", self.aero)
         form.addRow("Agent sửa font", self.font_fix)
         form.addRow("Model LLM sửa font", self.font_model)
         form.addRow("Agent mô tả file", self.file_describe)
@@ -187,9 +219,11 @@ class InputPage(Page):
         self.template.field.textChanged.connect(self.clear_preview)
         preview_button = QPushButton("Xem trước template")
         preview_button.clicked.connect(self.preview)
-        self.content.addWidget(preview_button)
-        self.content.addWidget(self.preview_status)
-        self.content.addWidget(self.table, 1)
+        self.table.setMinimumHeight(220)
+        body_layout.addWidget(preview_button)
+        body_layout.addWidget(self.preview_status)
+        body_layout.addWidget(self.table)
+        body_layout.addStretch()
         self.actions(left=(("Quay lại", go_back),), right=(("Tiếp tục", go_next),))
         def show_test_mode(enabled):
             form.setRowVisible(self.test_limit, enabled)

@@ -1,0 +1,2 @@
+# Runtime only. Install requirements.txt first; do not combine with GPU runtime.
+paddlepaddle==3.3.0

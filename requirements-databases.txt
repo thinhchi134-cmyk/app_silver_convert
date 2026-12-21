@@ -1,0 +1,4 @@
+# Optional native readers. Windows may need matching headers/libraries/compiler.
+berkeleydb>=18.1.8,<19
+plyvel>=1.5,<2
+# ESE: compatible libesedb binding or esedbexport must be installed separately.

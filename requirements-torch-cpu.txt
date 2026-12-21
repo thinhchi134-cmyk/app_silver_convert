@@ -1,0 +1,6 @@
+# Optional pre-install before requirements.txt: CPU PyTorch for VietOCR.
+# Paddle GPU is independent. Run separately, never include via -r in main file:
+# pip index options apply globally to an invocation.
+--index-url https://download.pytorch.org/whl/cpu
+torch>=2.2,<3
+torchvision>=0.17,<1

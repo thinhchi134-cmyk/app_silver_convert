@@ -1,1 +1,5 @@
+# Run pip from app_silver_convert/. See README.md for CPU/GPU installation.
+# Shared app/readers/AERO/VietOCR dependencies, without a Paddle runtime.
+# Afterwards install ONE of requirements-cpu.txt or requirements-gpu.txt.
 PySide6-Essentials>=6.7,<7
+./pipeline[recovery,large-images,bim,revit,office-technical,file-metadata,access,rocksdb,aero,ocr-vietnamese]

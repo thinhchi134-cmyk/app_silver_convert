@@ -1,7 +1,7 @@
 """Phase 11 — test tích hợp seam compat AERO (MASTER_SPEC §7, B1–B9).
 
 Phạm vi: flag matrix + precedence, rollback kill-switch, RowMapper parity với
-filter legacy, mutation detection, fallback per-image, delegation PDF/EMF,
+filter legacy, mutation detection, fallback per-image/page, PDF rendering/EMF delegation,
 privacy (persist_content=False, event không mang nội dung), wiring open_ocr
 (env-gated, bundled không bao giờ V2). Không chạy full regression/benchmark
 (spec Phase 11: operator tự verify).
@@ -260,13 +260,110 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(legacy.image_calls, ["ve_hinh.emf"])
         self.assertEqual(rows, [{"content": "legacy:ve_hinh.emf"}])
 
-    def test_pdf_seams_delegate_legacy(self):
+    def test_disabled_pdf_seams_delegate_legacy(self):
         legacy = _FakeLegacy()
-        adapter = self._adapter(legacy, runner=lambda *a, **k: None)
+        adapter = self._adapter(legacy, flags=resolve_flags({}),
+                                runner=lambda *a, **k: self.fail("AERO disabled"))
         self.assertEqual(adapter.pdf_page("p1"), ["pdf"])
         self.assertEqual(adapter.pdf_image_retry("p1"), ["retry"])
         self.assertEqual(legacy.pdf_calls, [("pdf_page", "p1"),
                                             ("pdf_image_retry", "p1")])
+
+    def test_pdf_render_mapping_rotation_and_temp_cleanup(self):
+        import pymupdf
+        from PIL import Image
+
+        for rotation in (0, 90, 180, 270):
+            for retry in (False, True):
+                with self.subTest(rotation=rotation, retry=retry), pymupdf.open() as doc:
+                    doc.new_page(width=400, height=300)
+                    page = doc.new_page(width=400, height=300)
+                    page.set_cropbox(pymupdf.Rect(20, 30, 380, 280))
+                    page.set_rotation(rotation)
+                    paths = []
+                    def runner(path, **kw):
+                        paths.append(Path(path))
+                        with Image.open(path) as image:
+                            self.assertEqual(image.mode, "RGB")
+                        return _FakeResult([_row("MẶT BẰNG TẦNG 2", bbox=(10, 20, 50, 40))])
+                    legacy = _FakeLegacy(no_marks=True)
+                    adapter = self._adapter(legacy, runner=runner, accents_fn=lambda t: "MAT BANG TANG 2")
+                    rows = adapter.pdf_image_retry(page) if retry else adapter.pdf_page(page)
+                    row = rows[0]
+                    scale = 2 if retry else 3
+                    self.assertEqual(row["page_number"], 2)
+                    self.assertEqual(row["content_no_marks"], "MAT BANG TANG 2")
+                    self.assertEqual(row["provenance"]["bbox"], tuple(v*3/scale for v in (10, 20, 50, 40)))
+                    self.assertEqual(row["provenance"]["coordinate_space"], "pdf_pixels_216dpi")
+                    self.assertEqual(audit_aero_rows(rows), [])
+                    self.assertFalse(paths[0].exists())
+                    self.assertEqual(legacy.pdf_calls, [])
+
+    def test_pdf_failure_empty_and_invalid_box_fall_back(self):
+        import pymupdf
+
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=100, height=100)
+            for retry in (False, True):
+                for result in (RuntimeError("model failed"), _FakeResult([]),
+                               _FakeResult([_row("bad", bbox=(-1, 0, 20, 20))])):
+                    with self.subTest(retry=retry, result=result):
+                        paths = []
+                        def runner(path, **kw):
+                            paths.append(Path(path))
+                            if isinstance(result, Exception):
+                                raise result
+                            return result
+                        legacy = _FakeLegacy()
+                        adapter = self._adapter(legacy, runner=runner)
+                        rows = adapter.pdf_image_retry(page) if retry else adapter.pdf_page(page)
+                        self.assertEqual(rows, ["retry"] if retry else ["pdf"])
+                        self.assertEqual(adapter.stats()["fallbacks"], 1)
+                        self.assertFalse(paths[0].exists())
+
+    def test_large_pdf_render_is_bounded_and_coordinates_keep_scale(self):
+        import pymupdf
+        from PIL import Image
+
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=12000, height=9000)
+            def runner(path, **kw):
+                with Image.open(path) as image:
+                    self.assertLessEqual(max(image.size), 6001)
+                    self.assertLessEqual(image.width * image.height, 20_010_000)
+                return _FakeResult([_row("Large sheet", bbox=(10, 20, 30, 40))])
+            adapter = self._adapter(_FakeLegacy(), runner=runner)
+            rows = adapter.pdf_page(page)
+            meta = rows[0]["provenance"]
+            scale = meta["pdf_render_scale"]
+            self.assertLess(scale, 1)
+            self.assertEqual(meta["bbox"], tuple(v*3/scale for v in (10, 20, 30, 40)))
+
+    def test_pdf_reader_routes_scan_to_aero_and_keeps_native_text(self):
+        import pymupdf
+        from core.readers.pdf_reader import read
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mixed.pdf"
+            with pymupdf.open() as doc:
+                doc.new_page(width=300, height=200).insert_text((20, 30), "Native PDF text")
+                doc.new_page(width=300, height=200)  # no embedded text: scan route
+                doc.save(path)
+            runner = mock.Mock(return_value=_FakeResult([
+                _row("Bien ban nghiem thu cong trinh tang hai", bbox=(10, 20, 300, 60))]))
+            legacy = _FakeLegacy()
+            adapter = self._adapter(legacy, runner=runner)
+            chunks, pages, detail, status, complete = read(path, ".pdf", adapter)
+            self.assertEqual(pages, 2)
+            self.assertEqual(chunks[0]["content"].strip(), "Native PDF text")
+            aero_row = chunks[1]
+            self.assertEqual(aero_row["page_number"], 2)
+            self.assertEqual(aero_row["provenance"]["pdf_text_method"], "ocr_scan")
+            self.assertIn("aero", aero_row["provenance"])
+            self.assertEqual(status, "PARTIAL")
+            self.assertFalse(complete)
+            runner.assert_called_once()
+            self.assertEqual(legacy.pdf_calls, [])
 
     def test_no_marks_property_delegates_to_legacy(self):
         legacy = _FakeLegacy(no_marks=True)

@@ -28,8 +28,11 @@ không bao giờ bật; chỉ ghi event in-process (không persist nội dung).
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from core.aero.controller import run_ocr
 from core.aero.recognition import RecognitionOptions
@@ -153,8 +156,8 @@ class LegacyCompatAdapter:
 
     - V2 lỗi (bất kỳ exception nào từ runner) ⇒ fallback legacy per-image +
       event in-process (không raise, không mất dấu im lặng ở tầng V2).
-    - PDF seams (pdf_page/pdf_image_retry) delegate legacy trong lần tích hợp
-      này (V2-for-PDF cần array seam ở detect/preprocess — limitation ghi rõ).
+    - PDF được render thành PNG tạm có giới hạn kích thước, chạy V2 rồi
+      đổi bbox về pdf_pixels_216dpi; lỗi hoặc không có chữ thì thử legacy.
     - EMF native (.emf) delegate legacy (V2 không xử lý vector native).
     """
 
@@ -212,10 +215,57 @@ class LegacyCompatAdapter:
         return rows
 
     def pdf_page(self, page):
-        return self._legacy.pdf_page(page)
+        return self._pdf(page, retry=False)
 
     def pdf_image_retry(self, page):
-        return self._legacy.pdf_image_retry(page)
+        return self._pdf(page, retry=True)
+
+    def _pdf(self, page, *, retry):
+        legacy_read = self._legacy.pdf_image_retry if retry else self._legacy.pdf_page
+        if not self.flags.enabled:
+            return legacy_read(page)
+        self._runs += 1
+        page_number = page.number + 1
+        try:
+            import pymupdf
+
+            width, height = page.rect.width, page.rect.height
+            # Bound full-page allocation, including unusually large CAD sheets.
+            scale = (min(2.0, 2600 / max(width, height)) if retry else
+                     min(3.0, 6000 / max(width, height),
+                         math.sqrt(20_000_000 / (width * height))))
+            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale),
+                                    colorspace=pymupdf.csRGB, alpha=False)
+            with TemporaryDirectory(prefix="silver-aero-pdf-") as directory:
+                path = Path(directory) / "page.png"
+                pixmap.save(str(path))
+                result = self._runner(str(path), recognition_options=self.recognition_options)
+            rows, dropped = RowMapper.map(
+                result, minimum=self._minimum, no_marks=self.no_marks,
+                accents_fn=self._accents_fn, page_number=page_number)
+            for row in rows:
+                meta = row["provenance"]
+                bbox = meta.get("bbox")
+                if (not bbox or len(bbox) != 4 or not all(math.isfinite(v) for v in bbox)
+                        or not (0 <= bbox[0] < bbox[2] <= pixmap.width
+                                and 0 <= bbox[1] < bbox[3] <= pixmap.height)):
+                    raise ValueError("AERO returned an invalid PDF bounding box")
+                # PyMuPDF raster bounds can have a nonzero origin (crop/rotation).
+                meta.update(
+                    bbox=tuple((v + (pixmap.x if i % 2 == 0 else pixmap.y)) * 3 / scale
+                               for i, v in enumerate(bbox)),
+                    coordinate_space="pdf_pixels_216dpi", pdf_render_scale=scale)
+            if not rows:
+                raise ValueError("No AERO PDF text passed the confidence filter")
+            self.events.append({"kind": "aero_run", "page_number": page_number,
+                                "retry": retry, "rows": len(rows),
+                                "dropped_by_minimum": dropped})
+            return rows
+        except Exception as error:
+            self._fallbacks += 1
+            self.events.append({"kind": "aero_fallback", "page_number": page_number,
+                                "retry": retry, "error": f"{type(error).__name__}: {error}"})
+            return legacy_read(page)
 
     def stats(self) -> dict:
         return {"runs": self._runs, "fallbacks": self._fallbacks,

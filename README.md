@@ -1,238 +1,302 @@
-# Chạy Silver Extract
+# Silver Extract
 
-Silver Extract dùng template Silver hoặc quét thư mục nguồn, trích xuất nội dung, lập chỉ mục từ khóa và tạo `upload_ready/`. Runner xử lý hết các lô của một dự án trước khi sang dự án kế tiếp. Các mã nhãn sẵn có được giữ nguyên.
+Ứng dụng Windows/PySide6 đọc tài liệu từ local hoặc SMB, trích xuất nội dung,
+OCR ảnh/PDF, chuyển đổi định dạng được hỗ trợ, lập chỉ mục từ khóa và tạo
+`upload_ready/`. Đầu vào là template Silver JSONL hoặc danh sách quét thư mục.
+Runner xử lý theo dự án/lô, lưu checkpoint để tạm dừng và tiếp tục.
 
-## Chuẩn bị
+## 1. Cài đặt trên Windows
 
-- Cài Python 3.12 x64 cho tài khoản Windows và cài Node.js trên PATH. [Tải Python 3.12 cho Windows](https://www.python.org/downloads/release/python-31210/)
-- Thư mục tài liệu gốc có thể ở ngoài gói, kể cả ổ khác, thư mục OneDrive đã đồng bộ hoặc đường dẫn UNC đọc được bằng tài khoản Windows. Dùng template JSONL nếu cần giữ ID và đường dẫn do hệ thống nguồn cấp. Chọn nơi xuất nằm ngoài thư mục nguồn.
-- Cài LibreOffice để xử lý Office đời cũ và trình đọc RAR/7z phù hợp nếu lô có các định dạng đó.
-- Chạy các lệnh PowerShell bên dưới từ thư mục `silver_extract_no_labels_code`.
-
-Silver chạy trực tiếp bằng Python đã cài trên Windows. Trong PowerShell, trỏ tới đúng bản Python mà launcher sẽ dùng:
+Dùng **Python 3.12 x64** và **Node.js trên PATH**. Các lệnh dưới đây là PowerShell,
+chạy từ thư mục `app_silver_convert` của checkout này:
 
 ```powershell
+Set-Location 'D:\silver app\newapp\app_silver_convert'
 $silverPython = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'
 & $silverPython --version
 node --version
+& $silverPython -m pip install --upgrade pip setuptools wheel
 ```
 
-Các thư viện được cài bằng `pip --user` cho tài khoản hiện tại. Nếu cài Python ở vị trí khác, chỉnh `$silverPython` theo đường dẫn thực tế và mở app bằng `& $silverPython .\main.py`.
+Đổi đường dẫn checkout/Python nếu cài ở nơi khác. Dùng cùng Python để cài và chạy.
+Không cần `.env`; không phải cài lại mỗi lần mở app.
 
-| Công cụ | Cần khi nào |
-|---|---|
-| **ODA File Converter** | Chuyển bản vẽ DWG sang DXF. |
-| **PaddleOCR và PaddlePaddle** | OCR ảnh và PDF scan. Chọn cài CPU hoặc GPU NVIDIA theo máy xử lý. |
-| **Tesseract OCR** | Đọc PDF scan trước khi thử PaddleOCR. Cài thêm dữ liệu tiếng Việt và tiếng Anh. |
-| **Ollama** | Cần khi bật **AI mô tả ảnh**. Cài Ollama rồi tải model nhận ảnh vào máy. |
+### Cài dependency chung
 
-### Cài ODA File Converter cho bản vẽ DWG
-
-1. Tải bộ cài **Windows x64** và chạy trình cài đặt. [Trang tải ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter)
-2. Tìm `ODAFileConverter.exe` trong thư mục cài đặt. Lệnh sau tìm dưới các thư mục ODA mặc định. Nếu cài ở vị trí khác, gán trực tiếp đường dẫn đến tệp `.exe` cho `$odaExe`.
+Đóng app trước khi cập nhật package. VietOCR hiện chạy CPU; cài PyTorch CPU trước
+rồi cài bộ chung. Paddle vẫn có thể chạy GPU độc lập:
 
 ```powershell
-$odaExe = Get-ChildItem -LiteralPath @('C:\Program Files\ODA', 'C:\Program Files (x86)\ODA') `
-    -Filter ODAFileConverter.exe -File -Recurse -ErrorAction SilentlyContinue |
-    Select-Object -First 1 -ExpandProperty FullName
-$odaExe
+& $silverPython -m pip install -r .\requirements-torch-cpu.txt
+& $silverPython -m pip install -r .\requirements.txt
 ```
 
-Pipeline tự tìm ODA trên PATH và trong các thư mục cài đặt mặc định để chuyển DWG sang DXF. Có thể chỉ định tệp thực thi ở ô **ODA Converter**, bằng `--oda-path` với runner Python hoặc `-OdaPath` với script PowerShell.
+`requirements.txt` cài giao diện, pipeline, Office, CAD/SVG, ảnh lớn, IFC/Revit,
+metadata, Access/RocksDB, PaddleOCR, AERO và VietOCR/PyTorch. Dependency pipeline
+được khai báo tập trung trong `pipeline/pyproject.toml`.
+VietOCR 0.3.13 phát hành trên PyPI ghim Pillow 10.2.0 và imgaug 0.4.0;
+extra `ocr-vietnamese` giới hạn NumPy dưới 2 để tương thích imgaug.
+Pip có thể đổi phiên bản đã cài để thỏa các ràng buộc này; hãy chạy `pip check`.
+Đây là requirements theo khoảng phiên bản, chưa phải lockfile môi trường.
 
-### Cài PaddleOCR chạy CPU
+**Chọn thêm đúng một runtime Paddle dưới đây.** File chung không chọn CPU/GPU.
 
-Chọn mục CPU hoặc GPU theo máy xử lý. [Hướng dẫn cài PaddleOCR](https://www.paddleocr.ai/main/en/version3.x/installation.html)
-
-```powershell
-& $silverPython -m pip install --user setuptools '.\pipeline[recovery,ocr-local,large-images]'
-& $silverPython -c "import paddle; from paddleocr import PaddleOCR; paddle.utils.run_check()"
-```
-
-### Cài PaddleOCR chạy GPU NVIDIA
-
-Kiểm tra máy nhận GPU và driver bằng `nvidia-smi`. Ví dụ dưới đây dùng PaddlePaddle GPU 3.2.2 cho CUDA 12.6. Chọn bản CUDA phù hợp với GPU và driver của máy theo hướng dẫn Windows của PaddlePaddle. [Bảng cài đặt PaddlePaddle trên Windows](https://github.com/PaddlePaddle/docs/blob/develop/docs/install/pip/windows-pip_en.md)
-
-Dùng Python đã cài trên Windows để cài `paddleocr` cùng `paddlepaddle-gpu`. Chọn một trong hai cách cài CPU hoặc GPU. Bản PaddlePaddle GPU cũng chạy được chế độ CPU trong app. [Tài liệu cài PaddleOCR 3.x](https://www.paddleocr.ai/main/en/version3.x/installation.html)
+### GPU NVIDIA
 
 ```powershell
 nvidia-smi
-& $silverPython -m pip install --user paddlepaddle-gpu==3.2.2 -i https://www.paddlepaddle.org.cn/packages/stable/cu126/
-& $silverPython -m pip install --user setuptools '.\pipeline[recovery,large-images]' 'paddleocr>=3.3,<4'
+& $silverPython -m pip install -r .\requirements-gpu.txt
+```
+
+File GPU chọn `paddlepaddle-gpu==3.3.0` từ kho CUDA 12.9 chính thức. Chạy riêng
+lệnh này: index pip áp dụng cho cả một lần gọi, không gộp file GPU/PyTorch CPU
+với file chung. Nếu phiên bản GPU này đã cài thì pip giữ lại khi thỏa mãn.
+Không cài thêm `paddlepaddle` CPU hoặc extra `pipeline[ocr-local]`.
+
+Driver phải tương thích GPU/wheel. CUDA 12.9 GA đi kèm driver Windows từ 576.02;
+kiểm tra tài liệu tương thích nếu dùng driver cũ hơn. Thấy GPU trong nvidia-smi
+chưa xác nhận tính toán hoặc OCR thành công.
+[Paddle Windows](https://github.com/PaddlePaddle/docs/blob/develop/docs/install/pip/windows-pip.md)
+· [CUDA 12.9](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-toolkit-release-notes/)
+
+### CPU
+
+Với môi trường chưa cài Paddle GPU:
+
+```powershell
+& $silverPython -m pip install -r .\requirements-cpu.txt
+```
+
+Chọn **CPU** trong app. Không cài hai runtime cùng môi trường vì cùng cung cấp
+module `paddle`. Khi chuyển CPU/GPU, dùng môi trường riêng hoặc gỡ runtime cũ trước.
+
+### Kiểm tra sau cài
+
+```powershell
 & $silverPython -m pip check
-& $silverPython -c "import paddle; from paddleocr import PaddleOCR; assert paddle.is_compiled_with_cuda() and paddle.device.cuda.device_count() > 0, 'CUDA GPU unavailable'; paddle.set_device('gpu:0'); print((paddle.to_tensor([1.0]) + 1).numpy())"
+& $silverPython -c "import torch, torchvision, paddle, paddleocr, pymupdf, cv2, shapely, pyclipper, skimage; from vietocr.tool.predictor import Predictor; from PySide6.QtWidgets import QApplication; print('Import app/OCR/AERO OK')"
 ```
 
-Nếu lệnh cuối in `[2.]`, PaddlePaddle đã thực thi phép tính trên GPU. Lần đầu chạy OCR cần mạng để tải model khi chưa có cache. Windows cần SQLite có FTS5 để tạo chỉ mục tìm kiếm từ khóa.
-
-### Cài bộ đọc FIG MATLAB, Outlook MSG và Microsoft Project MPP
+Nếu cài GPU, thử phép tính thật; nạp torch trước paddle theo workaround DLL Windows:
 
 ```powershell
-& $silverPython -m pip install --user '.\pipeline[office-technical]'
+& $silverPython -c "import torch; import paddle; print('Paddle:', paddle.__version__); print('CUDA:', paddle.is_compiled_with_cuda()); paddle.set_device('gpu:0'); print((paddle.to_tensor([1.0])+1).numpy())"
 ```
 
-MPP dùng MPXJ và cần Java cùng kiến trúc với Python. Nếu Java chưa được tự dò,
-đặt `JAVA_HOME` đến thư mục cài Java trước khi mở app. DWT dùng ODA và ezdxf. Với DST
-cần bản xuất XML, đặt cạnh nguồn với tên như `sheet-set.dst.xml`.
+`CUDA: True` và `[2.]` xác nhận phép tính GPU. Sau đó thử vài ảnh/PDF scan;
+import và tensor chưa xác nhận toàn bộ model OCR.
 
-### Bật trích mã VBA, shortcut và metadata video
+## 2. Công cụ ngoài Python và model
+
+Pip không cài các ứng dụng/driver sau và không bảo đảm có đủ checkpoint:
+
+| Công cụ | Dùng cho | Kiểm tra / thiết lập |
+|---|---|---|
+| Node.js | Chia template và tách kết quả OCR | `node --version` |
+| Tesseract x64 + `vie`, `eng` | PDF scan, ensemble, đọc lại và fallback AERO | `--list-langs`; app tự dò hoặc chọn `.exe` |
+| ODA File Converter | DWG/DWT và tệp chữ ký DWG tương thích | Chọn `ODAFileConverter.exe` hoặc để tự dò |
+| LibreOffice | Chuyển Office đời cũ | Cài và kiểm tra `soffice` |
+| Ollama + model | Mô tả ảnh, sửa dấu và agent | Dịch vụ local `127.0.0.1:11434` |
+| Java | Microsoft Project qua MPXJ | `java -version`; `JAVA_HOME` nếu cần |
+| FFmpeg / ffprobe | Metadata MOV/MP4 | `ffprobe -version` hoặc `SILVER_FFPROBE` |
+| Access ODBC x64 | Đọc bảng Access | Driver cùng kiến trúc Python |
+| Backend giải nén ngoài | RAR khi reader yêu cầu | WinRAR/UnRAR/7-Zip phù hợp; ZIP/7z có reader Python |
+
+Tesseract thường ở vị trí sau; danh sách ngôn ngữ phải có `vie` và `eng`:
 
 ```powershell
-$silverPython = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'
-& $silverPython -m pip install --user '.\pipeline[file-metadata]'
+& 'C:\Program Files\Tesseract-OCR\tesseract.exe' --list-langs
 ```
 
-DVB dùng oletools, còn LNK và MAS có chữ ký Shell Link dùng pylnk3.
-MOV/MP4 tự dò `ffprobe` trong PATH và một số thư mục cài FFmpeg phổ biến. Nếu cài ở chỗ khác, đặt biến môi trường trước khi mở app:
+[Tesseract Windows](https://tesseract-ocr.github.io/tessdoc/Installation.html#windows)
+· [Tessdata](https://github.com/tesseract-ocr/tessdata)
+· [ODA](https://www.opendesign.com/guestfiles/oda_file_converter)
 
-```powershell
-$env:SILVER_FFPROBE = 'C:\ffmpeg\bin\ffprobe.exe'
-& $env:SILVER_FFPROBE -version
-```
-
-MOV/MP4 vẫn được ghi metadata tên và dung lượng khi thiếu ffprobe; khi có ffprobe, app bổ sung container, thời lượng, codec, độ phân giải, audio và tag sẵn có. App không tự chép lời nói trong video.
-.2pm và .5pm dùng cùng ODA và ezdxf với DWG khi chữ ký khớp.
-
-### Cài Tesseract OCR cho PDF scan
-
-Tải bộ cài Windows x64 theo mục **Windows** trong tài liệu Tesseract. Chọn tiếng Việt và tiếng Anh trong bộ cài nếu có. Nếu thiếu, tải tệp `vie.traineddata` hoặc `eng.traineddata` và chép vào thư mục `tessdata` của bản cài. [Hướng dẫn cài Tesseract](https://tesseract-ocr.github.io/tessdoc/Installation.html#windows) · [Kho dữ liệu ngôn ngữ](https://github.com/tesseract-ocr/tessdata)
-
-```powershell
-$tesseract = 'C:\Program Files\Tesseract-OCR\tesseract.exe'
-& $tesseract --version
-& $tesseract --list-langs
-```
-
-Đổi `$tesseract` nếu cài ở vị trí khác. Danh sách ngôn ngữ cần có `vie` và `eng` để dùng thiết lập mặc định `vie+eng`. Để trống ô **Tesseract** nếu app có thể tìm qua PATH hoặc thư mục cài mặc định. Có thể chọn trực tiếp `tesseract.exe` nếu cần. Với PDF scan, vùng thiếu chữ đạt ngưỡng hoặc gặp lỗi khi dùng Tesseract sẽ được thử bằng PaddleOCR.
-
-### Cài Ollama để mô tả ảnh
-
-Cài Ollama cho Windows, mở từ Start Menu, rồi chạy các lệnh sau trong PowerShell mới. [Tải Ollama cho Windows](https://ollama.com/download/windows) · [Hướng dẫn thiết lập Windows](https://docs.ollama.com/windows)
+Với AI, cài [Ollama Windows](https://ollama.com/download/windows), mở dịch vụ rồi:
 
 ```powershell
 ollama pull qwen3.5:4b
 (Invoke-RestMethod 'http://127.0.0.1:11434/api/tags').models | Select-Object name
 ```
 
-Kết quả cần có `qwen3.5:4b`. Nếu không kết nối được cổng `11434`, kiểm tra Ollama đang chạy. Trong app, bật **AI mô tả ảnh**, để trống ô model để dùng mặc định và chọn **Thử tối đa 30 lượt** hoặc **Tất cả ảnh đủ điều kiện**. [Cách Silver dùng Ollama](core/ai/README.md)
+Đây là model mặc định trong code; có thể chọn model local khác phù hợp tác vụ.
+Legacy Paddle/VietOCR có thể tải checkpoint lần đầu. AERO kiểm tra model cache;
+thiếu model có thể fallback. Cache PaddleX mặc định theo job là
+`data/cache/paddlex`; đặt `PADDLE_PDX_CACHE_HOME` trước khi mở app để dùng cache khác.
+Package đã cài không đồng nghĩa checkpoint đã sẵn sàng.
 
-## Chạy trên giao diện
-
-Từ thư mục `silver_extract_no_labels_code`, cài giao diện bằng cùng Python đã cài các thư viện xử lý. App dùng Python khởi động app làm mặc định cho pipeline. Không cần tạo `.env` hay kích hoạt môi trường ảo.
+## 3. Mở app và sử dụng
 
 ```powershell
-& $silverPython -m pip install --user -r requirements.txt
-& $silverPython -c "from PySide6.QtWidgets import QApplication"
 .\run_silver_local.cmd
 ```
 
-`run_silver_local.cmd` gọi trực tiếp Python 3.12 cài cho tài khoản Windows. Nếu Python được cài ở vị trí khác, gọi tệp thực thi đó bằng đường dẫn đầy đủ, ví dụ `& 'C:\Python312\python.exe' .\main.py`.
+Nếu terminal ở `D:\silver app\newapp`, dùng `.\app_silver_convert\run_silver_local.cmd`.
+Launcher gọi Python 3.12 tại `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`.
+Dùng Python khác thì mở `& $silverPython .\main.py`.
+Trang Đầu vào ưu tiên `.venv-gpu\Scripts\python.exe` trong checkout nếu có;
+dependency cũng phải cài vào Python đó nếu nó được dùng xử lý.
 
-### Mở Silver bằng tài khoản SMB riêng
+1. **Nguồn dữ liệu:** chọn local hoặc SMB có quyền đọc. Chọn root khớp đường dẫn
+   template; không thêm lặp `03_PROJECTS` nếu cấu trúc thực tế không có.
+   `inputs/03_PROJECTS` là dữ liệu mẫu, không phải nguồn công ty mặc định.
+2. **Đầu vào:** chọn template hoặc để trống và nhập mã dự án để quét. Chế độ test
+   đọc trực tiếp nguồn với giới hạn tệp. Trang có vùng cuộn, nút điều hướng cố định.
+   Chọn CPU/GPU, công cụ, AERO và các tùy chọn AI.
+3. **Xử lý:** chạy, xem log/tiến độ/bảng lỗi. Dừng sau tệp hoặc tạm dừng sau lô lưu
+   trạng thái ở ranh giới an toàn. Dừng ngay ngắt tiến trình job/con sau xác nhận.
+4. **Xuất kết quả:** chọn nơi lưu ngoài nguồn; mở kết quả và báo cáo lỗi.
+   Job hoàn tất tạo `upload_ready/`; dữ liệu lô dở chưa phải gói bàn giao hoàn chỉnh.
 
-Nếu Explorer đã kết nối máy chủ bằng một tài khoản khác và app báo lỗi Windows `1219`, mở một cửa sổ Silver với phiên xác thực mạng riêng:
+Template server giữ ID đã cấp; quét thư mục sinh ID cục bộ theo thông tin tệp.
+App đọc nguồn, ghi kết quả/chuyển đổi vào output/temp/cache. Tùy chọn SHA-256 so
+nguồn trước/sau; `Source integrity: unchanged` là thành công. Tên trùng không
+xác định duy nhất được báo `AMBIGUOUS`.
+
+### OCR legacy và AERO V2
+
+| Nhánh | Hoạt động |
+|---|---|
+| Legacy Paddle | `PP-OCRv5_server_det` + `latin_PP-OCRv5_mobile_rec`, CPU/GPU |
+| Ensemble ảnh | Đối chiếu Paddle mobile/server và Tesseract tiếng Việt nếu có |
+| Hybrid ảnh | VietOCR `vgg_seq2seq` CPU / Tesseract tiếng Anh; thiếu thư viện thì bỏ qua |
+| AERO tùy chọn | Phát hiện vùng → tiền xử lý/tái dựng → nhận dạng → kiểm chứng/phục hồi → sắp xếp |
+| PDF có chữ đọc được | Ưu tiên chữ có sẵn; có xử lý lỗi font |
+| PDF cần OCR, AERO bật | Render trang rồi chạy AERO; lỗi/rỗng/bbox sai thì về legacy |
+
+App bật các cờ legacy regions/ensemble/no-marks nếu chưa có biến môi trường ghi đè,
+và bật hybrid. `content_no_marks` thêm bản không dấu, giữ `content` gốc.
+AERO mặc định **tắt**; tích checkbox để dùng cho ảnh/PDF. Nó không thay reader
+Word/Excel/DWG. EMF native vẫn qua legacy. Adapter mặc định dùng `paddle_rec` và
+fallback `tesseract_rec`; checkbox không tự bật VietOCR làm engine AERO.
+Khởi tạo adapter vẫn cần Paddle legacy. Bundled runtime dùng Tesseract, chặn AERO.
+
+PDF AERO: tối đa 216 DPI, khoảng 20 triệu pixel/cạnh dài 6.000 pixel; lượt thử lại
+tối đa 144 DPI/cạnh dài 2.600 pixel. Bản vẽ rất lớn bị giảm độ phân giải nên có thể
+mất chữ nhỏ. PNG tạm tự xóa. Kết quả giữ số trang, bbox `pdf_pixels_216dpi` và
+`provenance.aero`. `PARTIAL`/cờ review không bảo đảm chữ đã chính xác.
+
+### Các tùy chọn AI
+
+- **AI mô tả ảnh:** Ollama xem ảnh và đối chiếu OCR, có ngân sách lượt gọi.
+- **LLM sửa dấu OCR:** hai lượt gán dấu/tìm chữ khuyết cho OCR ảnh, lưu audit.
+- **Agent sửa font:** khôi phục bảng mã cũ VNI/TCVN3/SHX theo bằng chứng.
+- **Agent mô tả file:** mô tả nội dung file kèm kiểm chứng.
+- **Rà ngữ nghĩa:** xem lại chunk OCR bị cờ; **tìm file tương tự** so tên/đuôi.
+- **AI sau mỗi lô:** hộp cấu hình vai trò, model và hạn mức Agent.
+
+Các tùy chọn AI cần dịch vụ/model thực tế và tốn thêm tài nguyên.
+Xem [AI](core/ai/README.md), [kiến trúc AERO](docs/ocr/ARCHITECTURE.md).
+
+## 4. CLI, resume và SMB
+
+Chạy từ thư mục app; thay nguồn/template bằng đường dẫn thật:
 
 ```powershell
-.\run_silver_smb.cmd 'DOMAIN\ai.read'
+& $silverPython -m core.processing.pipeline --template .\inputs\silver-template.jsonl --raw-root 'D:\DUONG_DAN_NGUON' --output .\data\output\job-moi --ocr-device gpu --aero
 ```
 
-Thay `DOMAIN\ai.read` bằng tên đăng nhập mạng đầy đủ do IT cấp. Nhập mật khẩu khi Windows hỏi. Trong cửa sổ Silver mới, chọn **Máy chủ tệp (SMB)**, nhập UNC rồi để trống hai ô tài khoản và mật khẩu trước khi bấm **Đăng nhập / Kiểm tra kết nối**. Tiến trình xử lý của cửa sổ mới dùng cùng phiên mạng riêng. Bước kiểm tra quyền đọc mới xác nhận thông tin đăng nhập có dùng được với share.
-
-1. **Nguồn dữ liệu** — chọn **Thư mục local** hoặc **Máy chủ tệp (SMB)**. Với SMB, nhập đường dẫn UNC đến thư mục được chia sẻ, ví dụ `\\VN1S020\TênShare\03_PROJECTS`. **Ping máy chủ** kiểm tra phản hồi mạng. **Đăng nhập / Kiểm tra kết nối** xác nhận quyền đọc thư mục. Điền tài khoản Windows, ví dụ `DOMAIN\tài-khoản`, và mật khẩu nếu cần, hoặc để trống để dùng phiên Windows hiện tại.
-2. **Đầu vào** — chọn template hoặc nhập mã dự án để quét thư mục. Giữ ô **Python xử lý** mặc định và chọn **CPU** hoặc **GPU NVIDIA** theo bản PaddlePaddle đã cài. Nếu cần mô tả ảnh, bật **AI mô tả ảnh** và chọn phạm vi. [Hướng dẫn Ollama](core/ai/README.md)
-3. **Xử lý** — bấm **Chạy xử lý**. App hiển thị tiến độ theo dự án, JSONL đang ghi và vừa lưu, bản ghi gần nhất và bảng lỗi cạnh log.
-4. **Xuất kết quả** — chọn nơi lưu trước khi chạy. Sau khi hoàn tất, bấm **Mở kết quả** để vào `upload_ready`, hoặc **Mở báo cáo lỗi** để xem toàn bộ danh sách tệp chưa xử lý được. Bảng trên trang này hiển thị tối đa 200 mục.
-
-### Định dạng đặc thù
-
-- **SVG, DWG, Illustrator** — bước phục hồi dùng chung logic tìm nguồn với bước đọc ban đầu. SVG có thể tạo PNG, DWG có thể chuyển thành DXF qua ODA, Illustrator có thể trích nội dung nếu có PDF tương thích nhúng bên trong. Kết quả và lý do lỗi được gộp vào bản ghi Silver.
-- **Database** — SQLite và Access giữ luồng hiện có. ESE đọc bảng/bản ghi bằng `pyesedb`, hoặc gọi `esedbexport` nếu có trong PATH/`SILVER_ESEDBEXPORT`. Berkeley DB đọc cặp khóa/giá trị bằng package `berkeleydb`, LevelDB đọc bản sao tạm của thư mục qua `plyvel`, còn RocksDB mở thư mục ở chế độ chỉ đọc qua `rocksdict`. Tệp `.ldb`/`.sst` thành phần chỉ ghi metadata; bản ghi `CURRENT` đại diện cho toàn bộ kho để tránh trích xuất lặp. Giá trị nhị phân nhỏ được mã hóa Base64, giá trị lớn chỉ ghi kích thước và SHA-256. Các bộ đọc giới hạn số bản ghi qua biến môi trường `SILVER_ESE_MAX_RECORDS`, `SILVER_BERKELEY_MAX_RECORDS`, `SILVER_KEYVALUE_MAX_RECORDS`; snapshot LevelDB mặc định tối đa 2 GiB, chỉnh bằng `SILVER_LEVELDB_SNAPSHOT_LIMIT_BYTES`. `.edb` được phân biệt giữa ESE và ETABS bằng header.
-
-Để bật trích xuất bảng Access, cài Microsoft Access Database Engine ODBC driver có cùng kiến trúc 32/64-bit với Python, rồi cài phần phụ thuộc Python:
+Quét thư mục, test 5 tệp; bỏ `--test-limit 5` để chạy luồng đầy đủ:
 
 ```powershell
-& $silverPython -m pip install --user 'pyodbc>=5,<6'
+& $silverPython -m core.processing.pipeline --project p123 --raw-root 'D:\DUONG_DAN_NGUON' --output .\data\output\test-p123 --ocr-device gpu --aero --test-limit 5
 ```
 
-Các engine database khác là tùy chọn. Cài từng package phù hợp với loại dữ liệu và môi trường Python đang chạy app:
+Xem cờ đầy đủ bằng `& $silverPython -m core.processing.pipeline --help`.
+Các cờ khác gồm `--verify-source`, `--proposed-labels`, `--oda-path`,
+`--tesseract-path`, `--tesseract-languages`, `--archive-temp-dir`, `--vlm`,
+`--llm-diacritic`, `--font-agents`, `--file-describe`, `--semantic-review`.
+
+Tiếp tục với cấu hình checkpoint:
 
 ```powershell
-& $silverPython -m pip install --user 'berkeleydb>=18.1.8,<19'
-& $silverPython -m pip install --user 'plyvel>=1.5,<2'
-& $silverPython -m pip install --user 'rocksdict>=0.3,<1'
+& $silverPython -m core.processing.pipeline --resume --output .\data\output\job-moi
 ```
 
-`plyvel`/`berkeleydb` có thể cần thư viện native phù hợp với Windows và phiên bản Python. Nếu package không cài được, app vẫn chạy và ghi metadata kèm thông báo thiếu reader. `pyesedb` thuộc dự án libesedb, thường cần bản build/binding khớp Python và Windows. Nếu dùng `esedbexport`, cài bộ công cụ libesedb rồi đặt chương trình trong PATH hoặc gán `$env:SILVER_ESEDBEXPORT` tới executable. Khi thiếu cả hai, ESE chỉ ghi metadata. Không cài package bằng một lệnh chung nếu máy không cần cả ba engine.
-- **Revit và IFC** — RVT được đọc trực tiếp bằng binding `rvt-rs` (metadata và phần tử giải mã được, theo phiên bản); IFC được đọc trực tiếp bằng IfcOpenShell. Cài bộ đọc RVT bằng `& $silverPython -m pip install --user 'rvt>=0.29,<0.30'`. [Hướng dẫn BIM](core/converters/revit/README.md)
+App có **Tiếp tục job**. Lô hoàn thành được bỏ qua; bản ghi dở được giữ để tiếp tục.
+Khi cần chạy lại lô, runner giữ dữ liệu cũ trong `interrupted/`. Resume dùng cấu
+hình đã lưu, không tự lấy các checkbox mới. ZIP PARTIAL của job đã hoàn tất có thể
+xử lý tiếp bằng `--retry-partial-zip --output <job>`.
 
-## Chạy bằng Python
-
-Runner tìm tệp nguồn theo đường dẫn và dùng tên tệp khi có thể xác định một ứng viên duy nhất. `content_hash` từ template được giữ nguyên. Runner mặc định không tính SHA-256 để đối chiếu với hash do hệ thống nguồn tạo. Tên trùng chưa xác định được vẫn có trạng thái `AMBIGUOUS`.
+SMB cần phiên có quyền share. Nếu Windows lỗi 1219 do kết nối bằng tài khoản khác:
 
 ```powershell
-& $silverPython -m core.processing.pipeline --template .\inputs\silver-template.jsonl --raw-root .\inputs\03_PROJECTS
+.\run_silver_smb.cmd 'DOMAIN\tai-khoan'
 ```
 
-`core/source/manifest.py` đọc danh sách lô và kiểm tra đường dẫn. `core/processing/pipeline.py` điều phối các bước trích xuất, chuyển đổi và xuất JSONL qua các module trong `pipeline/silver_transfer/`. App và lệnh Python dùng chung runner này. Node.js vẫn chạy hai bước chia template và chia kết quả OCR. Có thể dùng `--manifest` với manifest đã tạo.
+Nhập mật khẩu khi Windows hỏi, không lưu vào script. Trong cửa sổ mới dùng UNC
+và để trống tài khoản nếu dùng phiên mạng đã mở. Ping chưa xác nhận quyền đọc.
+Script cũ `pipeline/run_silver_batches.ps1` vẫn chạy batch; dùng app/runner Python
+cho quản lý job, AERO, resume và các tùy chọn mới.
 
-### Quét thư mục và tiếp tục job
-
-Ở trang **Nguồn dữ liệu**, chọn thư mục tài liệu. Ở trang **Đầu vào**, để trống template và nhập **Mã dự án khi quét**. Mỗi lần quét gán một mã dự án cho cả thư mục. Chế độ quét tạo ID cục bộ từ đường dẫn, dung lượng và thời điểm sửa tệp. Dùng template Silver của server khi cần giữ các ID đã cấp.
-
-Mỗi lần chạy từ app hoặc runner Python dùng cây dữ liệu sau.
+## 5. Cấu trúc code và kết quả
 
 ```text
-data/
-├── jobs/<job-id>/
-│   ├── input.jsonl
-│   ├── output.jsonl
-│   ├── checkpoint.json
-│   └── errors.jsonl
-├── temp/
-├── cache/
-├── output/<lần-chạy>/
-│   ├── job_location.json
-│   └── upload_ready/
-└── logs/<job-id>.log
+main.py                         Khởi động GUI
+app/                            Trang, component, QProcess worker
+core/source/                    Local/SMB, quét, template, giải quyết đường dẫn
+core/readers/                   Bộ đọc theo định dạng
+core/converters/                CAD, SVG, archive, Revit, chuyển đổi
+core/ocr/                       OCR legacy, ensemble, hybrid, đọc lại
+core/aero/                      OCR V2, adapter ảnh/PDF
+core/ai/                        Ollama và agent
+core/processing/                Runner, job, checkpoint, chuẩn hóa, review
+core/export/                    Xuất dữ liệu
+pipeline/silver_transfer/       CLI fill/recover/finalize/index
+tools/                          OCR/benchmark/chẩn đoán
+tests/                          Test unit/tích hợp
+docs/ocr/                       Thiết kế và quyết định AERO
+data/jobs/<job-id>/              input/output/checkpoint/errors
+data/output/<lan-chay>/          Dự án/nhóm/lô, upload_ready
+data/cache/                     Cache model, font và AI
+data/temp/                      Scratch job
+data/logs/                      Log
 ```
 
-`temp/` chứa thư mục làm việc tạm của mỗi lần chạy và được dọn khi runner kết thúc bình thường. `cache/` là vị trí mặc định mới cho model PaddleX. Có thể đặt `PADDLE_PDX_CACHE_HOME` để dùng lại cache có sẵn. Nếu chọn nơi lưu kết quả ngoài `data/output/`, tệp `job_location.json` ở nơi đó chỉ tới hồ sơ job và log trong `data/`. Có thể chuyển `output.jsonl` sang mảng JSON bằng `& $silverPython -m core.export.json_exporter <output.jsonl> <output.json>`.
+Mỗi lô có `silver_filled.jsonl`; nhóm ảnh còn có JSONL tách ảnh OCR/không OCR.
+`job_location.json` trỏ về hồ sơ job nếu output nằm ngoài nơi mặc định.
+Chỉ mục từ khóa cần SQLite FTS5. Xem [gói upload](UPLOAD_READY.md),
+[danh mục kết quả](RESULTS.md).
 
-Bấm **Tạm dừng sau lô** ở trang **Xử lý** và đợi trạng thái **Đã tạm dừng**. Khi chọn lại cùng thư mục nguồn và template rồi bấm **Chạy xử lý**, app tìm job chưa hoàn tất gần nhất và cho chọn **Tiếp tục job cũ** hoặc **Tạo job mới**. Tiếp tục dùng lại cấu hình và thư mục kết quả đã lưu. Tạo job mới dùng các tùy chọn đang chọn trên giao diện. Có thể dùng nút **Tiếp tục job** để chọn trực tiếp thư mục kết quả cũ.
+## 6. Định dạng đặc thù
 
-Runner tra checkpoint và bỏ qua lô đã lưu. Nếu job bị gián đoạn giữa lô, runner giữ kết quả dở trong `interrupted/` trước khi chạy lại lô đó. Với nguồn SMB, mở Silver bằng phiên có quyền đọc share trước khi tiếp tục.
+IFC/Revit dùng IfcOpenShell/`rvt`; mức đọc phụ thuộc phiên bản và khả năng giải mã,
+không bảo đảm lấy mọi dữ liệu BIM. [Chi tiết BIM](core/converters/revit/README.md).
+CAD proxy có thể cần Object Enabler/export bằng phần mềm gốc; ODA không đọc được
+mọi đối tượng. DST cần XML sidecar phù hợp. MPP cần Java/MPXJ. Video chỉ đọc metadata,
+chưa tự chép lời; thiếu ffprobe thì MOV/MP4 chỉ có metadata cơ bản.
 
-**Dừng sau tệp** chờ bộ đọc hoặc Ollama xử lý xong tệp hiện tại rồi lưu trạng thái và cập nhật `data/jobs/<job-id>/output.jsonl`. Lần tiếp tục dùng lại các bản ghi đã lưu của lô dở. Nếu đang chuyển đổi hoặc tổng hợp theo lô, yêu cầu dừng được xét ở ranh giới an toàn tiếp theo. `upload_ready` được tạo khi hoàn tất job.
-
-**Dừng ngay** yêu cầu xác nhận rồi ngắt tiến trình của job và các tiến trình con. Các lô đã có checkpoint vẫn dùng được. Khi tiếp tục, runner có thể chuyển dữ liệu dở sang `interrupted/` và chạy lại lô chưa hoàn tất.
+Access cần ODBC; RocksDB đã có trong requirements chung. Berkeley DB/LevelDB
+là tùy chọn native, cài khi có dữ liệu tương ứng:
 
 ```powershell
-& $silverPython -m core.processing.pipeline --project p123 --raw-root .\inputs\03_PROJECTS --output .\outputs\job-p123 --ocr-device gpu
+& $silverPython -m pip install -r .\requirements-databases.txt
 ```
 
-Để tiếp tục với thiết lập đã lưu, dùng `& $silverPython -m core.processing.pipeline --resume --output .\outputs\job-p123`.
+Có thể cài riêng một package nếu chỉ dùng một reader. Windows có thể cần build
+tools/thư viện native/wheel phù hợp. ESE cần binding libesedb hoặc `esedbexport`
+trên PATH/`SILVER_ESEDBEXPORT`. Thiếu reader/công cụ có thể chỉ ra metadata và lý do.
+Google Vision là chế độ CLI tùy chọn: cài `google-cloud-vision` và cấu hình xác
+thực riêng nếu dùng, không bắt buộc cho app mặc định.
 
-Runner tự dò Tesseract. Có thể ghi đè bằng `--tesseract-path 'C:\Program Files\Tesseract-OCR\tesseract.exe' --tesseract-languages vie+eng`. Với runner Python, thời điểm dùng để đặt tên đầu ra ưu tiên `uploaded_at` của bản ghi, sau đó `--server-uploaded-at` và cuối cùng là thời điểm bắt đầu chạy.
+## 7. Chẩn đoán và kiểm tra code
 
-## Chạy bằng script PowerShell cũ
+| Triệu chứng | Kiểm tra |
+|---|---|
+| Thiếu module paddle/vietocr/... | Cài bằng đúng Python trong log job, có thể khác Python GUI |
+| Có GPU nhưng OCR lỗi | Tensor CUDA + OCR thật; kiểm tra driver/wheel/kiến trúc |
+| AERO bật nhưng output dùng legacy | Kiểm tra cache model, dependency, lỗi inference/không có chữ đạt ngưỡng |
+| Ollama không kết nối | Dịch vụ, model và cổng 11434 |
+| `AMBIGUOUS`/không tìm thấy file | raw-root, template và tên trùng |
+| `PARTIAL`/`METADATA_ONLY` | Đọc detail/provenance và báo cáo lỗi |
+| Trang Đầu vào vẫn chật | Đóng/mở app để nhận vùng cuộn mới |
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\pipeline\run_silver_batches.ps1 -Template .\inputs\silver-template.jsonl -RawRoot .\inputs\03_PROJECTS -OcrPython $silverPython
+& $silverPython -m pip check
+& $silverPython -m unittest discover -s tests -p test_aero_integration.py -v
+& $silverPython -m unittest discover -s tests -p 'test_pdf*.py' -v
 ```
 
-Lệnh trên mặc định dùng CPU. Để dùng bản PaddlePaddle GPU đã cài, chạy lệnh dưới đây. Bỏ dòng `-OdaPath $odaExe` và dấu nối dòng ngay trước đó nếu muốn để pipeline tự tìm ODA.
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\pipeline\run_silver_batches.ps1 `
-    -Template .\inputs\silver-template.jsonl -RawRoot .\inputs\03_PROJECTS `
-    -OcrPython $silverPython -OcrDevice gpu `
-    -OdaPath $odaExe
-```
-
-Dùng `-Output` để chọn thư mục đầu ra mới hoặc `-ProcessingGroup anh-ocr` để chạy thử riêng nhóm ảnh.
-
-Pipeline ưu tiên `uploaded_at` của record, sau đó đến `-ServerUploadedAt` nếu được truyền, và cuối cùng dùng giờ bắt đầu chạy. Có thể chạy bằng `-Manifest` với manifest layout 2 đã chia sẵn. Manifest cũ vẫn chạy được các bước xử lý batch, còn bước tạo `upload_ready/` dùng layout 2.
-
-Script PowerShell mặc định ghi vào `outputs/silver-batches-<giờ-chạy>/`. Dùng app hoặc runner Python cho luồng quản lý job, tạm dừng, tiếp tục và Ollama. Dữ liệu đầu vào, đầu ra và môi trường Python được loại khỏi Git qua `.gitignore`.
-
-[Cấu trúc gói upload](UPLOAD_READY.md) · [Danh mục Results](RESULTS.md)
+Các test này dùng render PDF thật và runner OCR giả lập để kiểm tra tọa độ,
+fallback, nối reader. Test inference/benchmark riêng cần checkpoint và phần cứng;
+không dùng test giả lập để kết luận độ chính xác hay GPU OCR.
