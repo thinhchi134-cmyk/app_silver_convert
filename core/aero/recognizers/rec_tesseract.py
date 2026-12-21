@@ -33,15 +33,15 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from core.aero.detection import sha256_json
-from core.aero.rec_adapters import (
+from core.aero.regions.detection import sha256_json
+from core.aero.recognizers.rec_adapters import (
     BaseRecAdapter,
     RecInferenceError,
     RecInitError,
     RecRawResult,
     register_recognizer,
 )
-from core.aero.recognition import RecModelCard
+from core.aero.recognizers.recognition import RecModelCard
 
 
 def find_tesseract() -> Path | None:

@@ -1,6 +1,6 @@
 """Phase 08 verify gates — parity với legacy + feature mới.
 
-Parity: core/aero/verify_gates.py là PORT THUẦN của các gate legacy
+Parity: core/aero/quality/verify_gates.py là PORT THUẦN của các gate legacy
 (ocr_diacritic, hybrid_review, correction_rules, ensemble, drawing). File này
 được phép import legacy (ngoại lệ C29 — tests chỉ đối chiếu, không bắt aero
 import legacy trong production).
@@ -18,7 +18,7 @@ from core.ocr import ensemble as legacy_ens
 from core.ocr import hybrid_review as legacy_hyb
 from core.processing import correction_rules as legacy_cr
 
-from core.aero import verify_gates as g
+from core.aero.quality import verify_gates as g
 
 # ---------------------------------------------------------------------------
 # Dữ liệu parity — chuỗi tiếng Việt/kỹ thuật thực tế của bản vẽ

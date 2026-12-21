@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from core.aero.metrics import laplacian_variance, to_luminance
+from core.aero.imaging.metrics import laplacian_variance, to_luminance
 
 RECOVERY_VERSION = "aero-recovery-09"
 STAGE = "recover"

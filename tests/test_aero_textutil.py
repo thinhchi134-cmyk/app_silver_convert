@@ -7,7 +7,7 @@ Yêu cầu spec Phase 07 §12: "test port từ tests legacy về normalizer nh�
 import random
 import unittest
 
-from core.aero.textutil import (
+from core.aero.recognizers.textutil import (
     cer, edit_distance, fold, folded_distance, gt_metrics, skeleton_distance, wer,
 )
 from core.processing.correction_rules import distance as legacy_distance

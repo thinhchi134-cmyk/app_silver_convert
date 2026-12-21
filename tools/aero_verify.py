@@ -33,14 +33,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.aero.recognition import REC_POLICIES  # noqa: E402
+from core.aero.recognizers.recognition import REC_POLICIES  # noqa: E402
 
 DEFAULT_VERIFY_CONFIG = None
 
 
 def _load_rec_options(args):
     """RecognitionOptions từ flags (policy/primary/engines) + --rec-config."""
-    from core.aero.recognition import RecognitionOptions
+    from core.aero.recognizers.recognition import RecognitionOptions
     data = {}
     if getattr(args, "rec_config", None):
         data = json.loads(Path(args.rec_config).read_text(encoding="utf-8"))
@@ -54,7 +54,7 @@ def _load_rec_options(args):
 
 def _load_verify_options(args):
     """VerifyOptions từ --config JSON; llm_calls ép 0 (Phase 08 không LLM)."""
-    from core.aero.verification import VerifyOptions
+    from core.aero.quality.verification import VerifyOptions
     data = {}
     if getattr(args, "config", None):
         data = json.loads(Path(args.config).read_text(encoding="utf-8"))
@@ -64,7 +64,7 @@ def _load_verify_options(args):
 
 
 def _rec_budget(args):
-    from core.aero.recognition import RecognitionBudget
+    from core.aero.recognizers.recognition import RecognitionBudget
     return RecognitionBudget(max_regions=args.max_regions,
                              max_inference_calls=args.max_inference_calls)
 
@@ -98,7 +98,7 @@ def _cmd_verify(args) -> int:
 
 
 def _cmd_verify_replay(args) -> int:
-    from core.aero.verify_stage import verify_regions
+    from core.aero.quality.verify_stage import verify_regions
     verify_options = _load_verify_options(args)
     payload_in = json.loads(Path(args.input).read_text(encoding="utf-8"))
     result = verify_regions(payload_in, verify_options)  # dict payload — không pixel

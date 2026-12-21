@@ -12,9 +12,10 @@ from PIL import Image
 from shapely.geometry import Polygon
 from shapely.errors import GEOSException
 
-from core.aero.metrics import laplacian_variance, noise_estimate, to_luminance
-from core.aero.detection import sha256_json
-from core.aero.transforms import TransformChain
+from core.aero.imaging.metrics import laplacian_variance, noise_estimate, to_luminance
+from core.aero.regions.detection import sha256_json
+from core.aero.imaging.transforms import TransformChain
+from core.aero.imaging.restoration import measure, restore
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class PreprocessingConfig:
     normalize_polarity: bool = False
     binarize: bool = False
     include_alternatives: bool = False
+    small_text_context: bool = False
 
     def __post_init__(self):
         for k,v in asdict(self).items():
@@ -417,6 +419,39 @@ def preprocess(result,path,config=None,*,retain_buffers=True):
                 decisions.append(PreprocessingDecision(key,op,status,str(e)))
             finally:
                 arr=None
+        # Keep source geometry and the original pixels for normal recognition.
+        # Only the optional language probe uses the padded context.
+        if (cfg.small_text_context and not q.blank and 0 < h <= cfg.small_height
+                and w >= 2*h and abs(angle) < cfg.skew_deg and cfg.max_upscale >= 2):
+            pad = min(6, max(4, round(h * .35)))
+            left, top = max(0, x-pad), max(0, y-pad)
+            right, bottom = min(image.width, X+pad), min(image.height, Y+pad)
+            factor = min(4, int(cfg.max_upscale))
+            size = ((right-left)*factor, (bottom-top)*factor)
+            forward = np.diag([factor, factor, 1.]) @ shift(-left, -top)
+            enlarged = None
+            for op in ("context", "context_thin", "context_light"):
+                if count >= cfg.max_variants:
+                    break
+                try:
+                    reserve(math.prod(size))
+                    if enlarged is None:
+                        source = np.asarray(image.crop((left, top, right, bottom)))
+                        enlarged = cv2.resize(source, size, interpolation=cv2.INTER_CUBIC)
+                        profile = measure(enlarged)
+                    arr = enlarged
+                    if op != "context":
+                        arr = restore(enlarged, profile, strong=op == "context_light")
+                        if np.array_equal(arr, enlarged):
+                            continue
+                    after = quality(arr, cfg, angle, height*factor, ratio)
+                    if not after.blank:
+                        keep(key, op, arr, forward, after, "small_text_context")
+                        count += 1
+                except (ValueError, cv2.error) as exc:
+                    decisions.append(PreprocessingDecision(key, op, "skipped", str(exc)))
+                    break
+            enlarged = arr = None
         if not retain_buffers:
             retained-=crop.nbytes
     image.close()

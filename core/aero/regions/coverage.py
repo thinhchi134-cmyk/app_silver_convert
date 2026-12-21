@@ -61,7 +61,7 @@ def validate_coverage(image_size, tiles, effective_resolution=None, role: str = 
     3. Gộp slab liền kề có khe hở giống nhau thành rect uncovered gọn.
     4. coverage_fraction = diện tích phủ / (w·h); overlap_stats từ union.
     """
-    from core.aero.resolution import CoverageReport
+    from core.aero.imaging.resolution import CoverageReport
 
     w, h = int(image_size[0]), int(image_size[1])
     scale_id = ""

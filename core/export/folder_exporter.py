@@ -9,6 +9,7 @@ import re
 import shutil
 from tempfile import TemporaryDirectory
 from .jsonl_exporter import read_rows
+from core.processing.image_outputs import batch_lines
 
 # Giới hạn kích thước chunk dữ liệu để đảm bảo rằng mỗi chunk không vượt quá 20.000 ký tự.
 CHUNK_LIMIT = 20_000
@@ -142,7 +143,7 @@ def export(root, manifest, selected_group=None):
             if any(count > 1 and document in children
                    for document, count in Counter(doc for doc, _ in batch_expected).items()):
                 raise ValueError(f"Archive inventory cannot distinguish versions in {run}")
-            for record in read_rows(run / "silver_filled.jsonl"):
+            for record in map(json.loads, batch_lines(run / "silver_filled.jsonl")):
                 record_id = identity(record)
                 if record_id in seen or record_id not in batch_expected:
                     raise ValueError(f"Unexpected or duplicate version: {record_id}")

@@ -21,8 +21,8 @@ if str(REPO_ROOT) not in sys.path:
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 import aero_profile  # noqa: E402
-from core.aero.resolution import PlannerInput, plan_resolution  # noqa: E402
-from core.aero.tile_provider import TileProvider  # noqa: E402
+from core.aero.imaging.resolution import PlannerInput, plan_resolution  # noqa: E402
+from core.aero.imaging.tile_provider import TileProvider  # noqa: E402
 from core.aero.types import AeroConfig, sha256_file  # noqa: E402
 
 SHA = "cd" * 32
@@ -308,7 +308,7 @@ class TileProviderTests(unittest.TestCase):
 
     # --- C26: grouped execution order giảm eviction -----------------------------
     def test_grouped_order_reduces_cache_evictions(self):
-        from core.aero.resolution import execution_order
+        from core.aero.imaging.resolution import execution_order
         cfg = AeroConfig(tile_size=128, tile_overlap=32, multiscale=True,
                          experimental_scales=(0.5,), max_scales=3)
         plan = plan_for((300, 200), cfg)

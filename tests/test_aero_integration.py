@@ -65,7 +65,9 @@ class FlagMatrixTests(unittest.TestCase):
         self.assertEqual(opts.primary_engine, "paddle_rec")
         self.assertEqual(tuple(opts.fallback_engines), ("tesseract_rec",))
         self.assertEqual(opts.deskew_first_angle_deg, 2.0)
-        self.assertFalse(opts.language_routing)
+        self.assertTrue(opts.language_routing)
+        self.assertFalse(_flags({AERO_ENABLED_ENV: "1", ROUTING_ENV: "0"}).routing)
+        self.assertFalse(_flags({AERO_ENABLED_ENV: "1", BUNDLED_ENV: "1"}).routing)
         opts2 = resolve_recognition_options(
             _flags({AERO_ENABLED_ENV: "1", ROUTING_ENV: "1", NO_DESKEW_ENV: "1"}))
         self.assertTrue(opts2.language_routing)
@@ -223,6 +225,46 @@ class _FakeLegacy:
 
 
 class AdapterTests(unittest.TestCase):
+    def test_mixed_pdf_crop_coordinates_and_duplicate_suppression(self):
+        import pymupdf
+        from tempfile import TemporaryDirectory
+        from core.readers.pdf_reader import read
+        from PIL import Image
+        for rotation in (0, 90, 180, 270):
+            with self.subTest(rotation=rotation), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "mixed.pdf"
+                with pymupdf.open() as doc:
+                    page = doc.new_page(width=400, height=300)
+                    page.insert_text((30, 40), "Native title")
+                    rect = pymupdf.Rect(80, 70, 280, 170)
+                    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 200, 100), False)
+                    pix.clear_with(255)
+                    page.insert_image(rect, pixmap=pix)
+                    page.insert_text((110, 110), "NATIVE")
+                    page.set_cropbox(pymupdf.Rect(10, 10, 390, 280))
+                    page.set_rotation(rotation)
+                    clip = pymupdf.Rect(page.get_image_info()[0]["bbox"]) * page.rotation_matrix
+                    word = page.search_for("NATIVE")[-1] * page.rotation_matrix
+                    local = tuple((v - clip[i % 2])*3 for i, v in enumerate(word))
+                    doc.save(path)
+                sizes = []
+                def runner(filename, **kwargs):
+                    with Image.open(filename) as image:
+                        sizes.append(image.size)
+                    return _FakeResult([_row("NATIVE", bbox=local),
+                                        _row("B", bbox=(50, 5, 70, 24)),
+                                        _row("A", bbox=(5, 7, 25, 24)),
+                                        _row("A", bbox=(6, 7, 26, 24))])
+                adapter = self._adapter(_FakeLegacy(), runner=runner)
+                rows, _, detail, _, _ = read(path, ".pdf", adapter)
+                self.assertEqual(sizes, [(clip.width * 3, clip.height * 3)], detail)
+                self.assertIn("Native title", rows[0]["content"])
+                self.assertEqual([r["content"] for r in rows[1:]], ["A", "B"], detail)
+                self.assertEqual([r["chunk_no"] for r in rows], [1, 2, 3])
+                meta = rows[1]["provenance"]
+                self.assertEqual(meta["pdf_text_method"], "ocr_image_region")
+                self.assertEqual(meta["bbox"][:2], (clip.x0*3+5, clip.y0*3+7))
+
     def _adapter(self, legacy, *, runner=None, env=None, **kw):
         return LegacyCompatAdapter(legacy, minimum=0.5, runner=runner,
                                    env=env or {AERO_ENABLED_ENV: "1"}, **kw)
@@ -419,6 +461,16 @@ class PrivacyDefaultsTests(unittest.TestCase):
     def test_aero_config_persist_content_default_false(self):
         self.assertFalse(AeroConfig().persist_content)
 
+    def test_app_routing_adapters_and_local_weights(self):
+        from core.aero import compat
+        with mock.patch.dict("os.environ", {}, clear=True):
+            adapters = compat._routing_adapters()
+            self.assertEqual(set(adapters), {"vietocr_rec", "tesseract_rec"})
+            self.assertEqual(adapters["vietocr_rec"].config.resolve_weights(),
+                             compat.DEFAULT_VIETOCR_WEIGHTS)
+        with mock.patch.dict("os.environ", {"SILVER_VIETOCR_WEIGHTS": "custom.pth"}):
+            self.assertEqual(compat._routing_adapters()["vietocr_rec"].config.weights, "custom.pth")
+
     def test_default_runner_uses_run_ocr_with_recognition_options(self):
         from core.aero import compat as compat_mod
 
@@ -462,6 +514,90 @@ class WiringTests(unittest.TestCase):
     def test_adapter_no_marks_matches_open_ocr_default(self):
         ocr = self._open({AERO_ENABLED_ENV: "1"})
         self.assertFalse(ocr.no_marks)
+
+
+class LLMFixGateTests(unittest.TestCase):
+    """C42 — lớp correction LLM (gán dấu + tìm khuyết) trên rows V2 qua cổng
+    env giống legacy reader; KHÔNG lexicon, không bao giờ làm mất chữ gốc."""
+
+    GATE_ENVS = ("SILVER_OCR_LLM_DIACRITIC", "SILVER_OCR_LLM_MODEL",
+                 "SILVER_OCR_LLM_AUDIT", "SILVER_OCR_LLM_LIMIT")
+
+    def setUp(self):
+        import core.aero.compat as compat
+        self.compat = compat
+        self._env = {k: os.environ.get(k) for k in self.GATE_ENVS}
+        for k in self.GATE_ENVS:
+            os.environ.pop(k, None)
+        self._fixer = compat._LLM_FIXER
+        self._broken = compat._LLM_FIXER_BROKEN
+        compat._LLM_FIXER = None
+        compat._LLM_FIXER_BROKEN = False
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.compat._LLM_FIXER = self._fixer
+        self.compat._LLM_FIXER_BROKEN = self._broken
+
+    @staticmethod
+    def _rows():
+        return [{"content": "LUOI NTHUA", "provenance": {"confidence": 0.9}}]
+
+    def test_gate_closed_by_default(self):
+        rows = self._rows()
+        self.assertIsNone(self.compat._llm_fixer())
+        self.assertEqual(self.compat._apply_llm_fix(rows, "x.png"), rows)
+        self.assertEqual(rows[0]["content"], "LUOI NTHUA")
+        self.assertNotIn("llm_before", rows[0]["provenance"])
+
+    def test_stub_fixer_applies_and_keeps_llm_before(self):
+        def fake_fix(fixer, path, rows):
+            for row in rows:
+                row["provenance"]["llm_before"] = row["content"]
+                row["content"] = "LƯỚI NHỰA"
+            return rows, {"dau": 1}
+
+        with mock.patch.object(self.compat, "_llm_fixer", return_value=object()), \
+                mock.patch("core.ai.ocr_diacritic.fix_image", side_effect=fake_fix):
+            rows = self.compat._apply_llm_fix(self._rows(), "x.png")
+        self.assertEqual(rows[0]["content"], "LƯỚI NHỰA")
+        self.assertEqual(rows[0]["provenance"]["llm_before"], "LUOI NTHUA")
+
+    def test_fixer_exception_keeps_original_rows(self):
+        def boom(fixer, path, rows):
+            raise RuntimeError("ollama sập")
+
+        with mock.patch.object(self.compat, "_llm_fixer", return_value=object()), \
+                mock.patch("core.ai.ocr_diacritic.fix_image", side_effect=boom):
+            rows = self._rows()
+            self.assertIs(self.compat._apply_llm_fix(rows, "x.png"), rows)
+        self.assertEqual(rows[0]["content"], "LUOI NTHUA")
+
+    def test_empty_rows_short_circuit(self):
+        with mock.patch.object(self.compat, "_llm_fixer", return_value=object()), \
+                mock.patch("core.ai.ocr_diacritic.fix_image",
+                           side_effect=AssertionError("không được gọi")):
+            self.assertEqual(self.compat._apply_llm_fix([], "x.png"), [])
+
+    def test_image_seam_applies_fix_when_gate_open(self):
+        def runner(path, **kw):
+            return _FakeResult([_row("LUOI NTHUA")])
+
+        def fake_fix(fixer, path, rows):
+            for row in rows:
+                row["content"] = "LƯỚI NHỰA"
+            return rows, {}
+
+        adapter = LegacyCompatAdapter(_FakeLegacy(), minimum=0.5, runner=runner,
+                                      env={AERO_ENABLED_ENV: "1"})
+        with mock.patch.object(self.compat, "_llm_fixer", return_value=object()), \
+                mock.patch("core.ai.ocr_diacritic.fix_image", side_effect=fake_fix):
+            rows = adapter.image("cad.jpg")
+        self.assertEqual([r["content"] for r in rows], ["LƯỚI NHỰA"])
 
 
 if __name__ == "__main__":

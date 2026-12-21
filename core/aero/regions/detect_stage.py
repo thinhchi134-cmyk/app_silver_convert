@@ -28,7 +28,7 @@ import hashlib
 from uuid import uuid4
 
 from core.aero.controller import plan_from_outcome
-from core.aero.detection import (
+from core.aero.regions.detection import (
     DETECTION_VERSION,
     PASS_ROLE_PRIMARY,
     STATUS_ACCEPTED,
@@ -42,11 +42,11 @@ from core.aero.detection import (
     build_candidate,
     detection_cache_key,
 )
-from core.aero.detectors import DetectorError, DetectorInput, create_detector
-from core.aero.inference_cache import InferenceCache, RawDetections
-from core.aero.loader import load_image
-from core.aero.resolution import execution_order
-from core.aero.tile_provider import TileProvider
+from core.aero.regions.detectors import DetectorError, DetectorInput, create_detector
+from core.aero.recognizers.inference_cache import InferenceCache, RawDetections
+from core.aero.imaging.loader import load_image
+from core.aero.imaging.resolution import execution_order
+from core.aero.imaging.tile_provider import TileProvider
 from core.aero.types import AeroConfig, AeroEvent, EventLevel, ProcessingState
 
 STAGE = "detection"

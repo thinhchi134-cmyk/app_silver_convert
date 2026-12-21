@@ -36,8 +36,8 @@ from dataclasses import dataclass, replace
 import numpy as np
 from PIL import Image
 
-from core.aero.resolution import RESAMPLE, ScaleSpec, TileSpec, tile_content_key
-from core.aero.transforms import TransformChain
+from core.aero.imaging.resolution import RESAMPLE, ScaleSpec, TileSpec, tile_content_key
+from core.aero.imaging.transforms import TransformChain
 
 _RESAMPLE_FILTERS = {
     "lanczos": Image.Resampling.LANCZOS,

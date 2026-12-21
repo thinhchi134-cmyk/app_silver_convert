@@ -24,8 +24,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from core.aero.detection import DetectionResult, polygon_bbox
-from core.aero.resolution import ResolutionPlan
+from core.aero.regions.detection import DetectionResult, polygon_bbox
+from core.aero.imaging.resolution import ResolutionPlan
 
 _EDGE_EPS_PX = 1.0     # polygon áp sát biên tile ≤ 1px (hình học, không quality)
 

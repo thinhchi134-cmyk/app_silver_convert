@@ -8,12 +8,12 @@ import unittest
 import numpy as np
 from PIL import Image
 
-from core.aero.detection import (
+from core.aero.regions.detection import (
     RAW_ACCESS_ENGINE_FILTERED,
     DetectorCapabilities,
     DetectorIdentity,
 )
-from core.aero.detectors import (
+from core.aero.regions.detectors import (
     BaseDetectorAdapter,
     DetectorError,
     DetectorInferenceError,
@@ -25,7 +25,7 @@ from core.aero.detectors import (
     create_detector,
     register_detector,
 )
-from core.aero.inference_cache import InferenceCache, RawDetections
+from core.aero.recognizers.inference_cache import InferenceCache, RawDetections
 
 
 def gray(w=64, h=48, value=200):
@@ -123,7 +123,7 @@ class RegistryTests(unittest.TestCase):
             register_detector(NoName)
 
     def test_paddle_adapter_registered(self):
-        import core.aero.det_paddle_ppocr  # noqa: F401 — đăng ký vào registry
+        import core.aero.regions.det_paddle_ppocr  # noqa: F401 — đăng ký vào registry
         self.assertIn("paddle_ppocr_det", available_detectors())
 
     def test_duplicate_name_conflict(self):

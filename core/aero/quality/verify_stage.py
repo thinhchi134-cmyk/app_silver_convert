@@ -21,12 +21,14 @@ mang before/proposed_text riêng; KHÔNG sinh text cho kết quả rỗng; khôn
 (llm_calls=0 — semantic gate hoãn, O3); output deterministic (không timestamp).
 """
 from __future__ import annotations
+import unicodedata
+
 
 from collections import OrderedDict
 
-from core.aero.rec_adapters import RecAdapterError, RecInput
+from core.aero.recognizers.rec_adapters import RecAdapterError, RecInput
 from core.aero.types import EventLevel, ProcessingState
-from core.aero.verify_gates import (
+from core.aero.quality.verify_gates import (
     _PLAIN_ONLY,
     check_diacritic,
     check_fill,
@@ -43,7 +45,7 @@ from core.aero.verify_gates import (
     suspicious_characters,
     vote_candidates,
 )
-from core.aero.verification import (
+from core.aero.quality.verification import (
     EVIDENCE_DICTIONARY,
     EVIDENCE_REREAD,
     EVIDENCE_UNICODE,
@@ -145,6 +147,11 @@ def _build_default_reread(buffers, adapters):
     return reread
 
 
+def _mark_count(text):
+    return sum(bool(unicodedata.combining(c)) or c in "Đđ"
+               for c in unicodedata.normalize("NFD", text))
+
+
 def verify_regions(recognition_result, options=None, reread=None,
                    buffers=None, adapters=None) -> VerificationResult:
     """Verify MỘT RecognitionResult (Phase 07). Nhận object hoặc dict payload
@@ -182,7 +189,9 @@ def verify_regions(recognition_result, options=None, reread=None,
         return VerificationResult(state.value, image_sha,
                                   frame_id, (), report, tuple(events))
 
-    terms = load_terms(options.dictionary_path, tuple(options.extra_terms))
+    terms = (load_terms(options.dictionary_path, tuple(options.extra_terms))
+             if options.enable_dictionary else
+             {"terms": frozenset(), "known_good": frozenset(), "sources": ()})
     dictionary = terms["terms"]
     known_good = terms["known_good"]
 
@@ -339,7 +348,8 @@ def verify_regions(recognition_result, options=None, reread=None,
                             gate = check_fill(text, reread_norm)
                             gate_name = GATE_CHECK_FILL
                         if not gate:
-                            if not protected_values_preserved(text, reread_norm, spans):
+                            if (_mark_count(reread_norm) < _mark_count(text)
+                                    or not protected_values_preserved(text, reread_norm, spans)):
                                 flags.append("protected_touched")
                                 proposals.append(CorrectionProposal(
                                     proposal_id=proposal_id(image_sha, frame_id,

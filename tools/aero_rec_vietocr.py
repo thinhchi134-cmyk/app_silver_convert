@@ -24,15 +24,15 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.aero.detection import sha256_json
-from core.aero.rec_adapters import (
+from core.aero.regions.detection import sha256_json
+from core.aero.recognizers.rec_adapters import (
     BaseRecAdapter,
     RecInferenceError,
     RecInitError,
     RecRawResult,
     register_recognizer,
 )
-from core.aero.recognition import RecModelCard
+from core.aero.recognizers.recognition import RecModelCard
 
 WEIGHTS_ENV = "SILVER_VIETOCR_WEIGHTS"
 

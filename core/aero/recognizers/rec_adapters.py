@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from core.aero.recognition import RecModelCard
+from core.aero.recognizers.recognition import RecModelCard
 
 
 # ---------------------------------------------------------------------------
@@ -195,10 +195,10 @@ def register_recognizer(cls: type) -> type:
 
 def create_recognizer(name: str, config=None) -> BaseRecAdapter:
     if name == "paddle_rec" and name not in _ADAPTER_REGISTRY:
-        from core.aero import rec_paddle  # lazy registration; no model import
+        from core.aero.recognizers import rec_paddle  # lazy registration; no model import
         _ADAPTER_REGISTRY[name] = rec_paddle.PaddleRecAdapter
     if name == "tesseract_rec" and name not in _ADAPTER_REGISTRY:
-        from core.aero import rec_tesseract  # lazy registration
+        from core.aero.recognizers import rec_tesseract  # lazy registration
         _ADAPTER_REGISTRY[name] = rec_tesseract.TesseractRecAdapter
     cls = _ADAPTER_REGISTRY.get(name)
     if cls is None:

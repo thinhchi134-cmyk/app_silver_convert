@@ -39,12 +39,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.aero.recognition import REC_POLICIES  # noqa: E402
+from core.aero.recognizers.recognition import REC_POLICIES  # noqa: E402
 
 
 def _load_rec_options(args):
     """RecognitionOptions từ flags (policy/primary/engines) + --rec-config."""
-    from core.aero.recognition import RecognitionOptions
+    from core.aero.recognizers.recognition import RecognitionOptions
     data = {}
     if getattr(args, "rec_config", None):
         data = json.loads(Path(args.rec_config).read_text(encoding="utf-8"))
@@ -58,7 +58,7 @@ def _load_rec_options(args):
 
 def _load_recovery_options(args):
     """RecoveryOptions từ --config JSON; llm ép 0 (Phase 09 không LLM)."""
-    from core.aero.recovery import RecoveryOptions
+    from core.aero.quality.recovery import RecoveryOptions
     data = {}
     if getattr(args, "config", None):
         data = json.loads(Path(args.config).read_text(encoding="utf-8"))
@@ -77,7 +77,7 @@ def _load_gap_hints(args):
 
 
 def _rec_budget(args):
-    from core.aero.recognition import RecognitionBudget
+    from core.aero.recognizers.recognition import RecognitionBudget
     return RecognitionBudget(max_regions=args.max_regions,
                              max_inference_calls=args.max_inference_calls)
 
@@ -85,8 +85,8 @@ def _rec_budget(args):
 def _build_det_pool(device):
     """Detector adapter pool cho local redetection (spec §5) — PaddlePP-OCR det,
     cùng construction pattern với tools/aero_detect.py."""
-    from core.aero.detection import DetectorConfig
-    from core.aero.det_paddle_ppocr import PaddlePPDetAdapter
+    from core.aero.regions.detection import DetectorConfig
+    from core.aero.regions.det_paddle_ppocr import PaddlePPDetAdapter
     cfg = DetectorConfig()
     if device:
         cfg = DetectorConfig(**{**cfg.to_dict(), "device": device})
@@ -97,7 +97,7 @@ def _load_source_array(image_path):
     """uint8 HxWx3 qua loader chuẩn hóa (EXIF + mode) — cùng đường load Phase 01;
     None nếu không đọc được (recovery vẫn chạy, redetect = no_pixels)."""
     import numpy as np
-    from core.aero.loader import load_image
+    from core.aero.imaging.loader import load_image
     outcome = load_image(Path(image_path))
     if outcome.image is None:
         return None
@@ -159,7 +159,7 @@ def _cmd_recover(args) -> int:
 
 
 def _cmd_recover_replay(args) -> int:
-    from core.aero.recovery_stage import recover
+    from core.aero.quality.recovery_stage import recover
     recovery_options = _load_recovery_options(args)
     gap_hints = _load_gap_hints(args)
     verification_payload = json.loads(Path(args.input).read_text(encoding="utf-8"))

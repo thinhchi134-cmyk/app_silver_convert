@@ -589,3 +589,157 @@ pipeline models; recorded as a production consideration.
    seam in detect/preprocess — approval requested, not implemented.
 4. Privacy preserved: `persist_content=False` (Amendment 7) is never enabled
    by the adapter; events are in-process metadata only.
+
+## C40 — Small-text-first ladder mechanism (default OFF), 21/12/2026
+
+**Context.** CAD `P051-201B Estella/01.Cad/3.jpg` (operator GT CSV: reference
+vs previous vs new) shows labels at ~10–17 px failing badly (`LUCK NMITA`,
+`LOCK NGIPA`, `piyoto`) while digits read perfectly. Root cause is the same
+structural flaw C38 fixed for tilt: the adaptive ladder stops at the first
+*acceptable* rung, and `acceptable()` only rejects empty text / below
+`retry_below_confidence` (None = off). An 11 px original read emits
+non-empty garbage ⇒ acceptable ⇒ the derived `upscale`/`context*` variants
+(the 4× upscales preprocessing already generates for regions under
+`small_height=24`) never run.
+
+**Change.** `RecognitionOptions.upscale_first_height_px` (new) +
+`rec_stage.ladder_for`: when the first usable variant is `original` with
+measured `quality.scale_px` under the threshold and an `upscale`/`context*`
+variant has a buffer, the derived variant is placed first — mirroring the
+deskew-first block. CLI `--no-upscale-first` for A/B baselines.
+
+**Default OFF, deliberately.** A/B on 3.jpg (same image, same device, one
+variable): original-first digits 6/6 correct; upscale-first misread sharp
+digits (`1120→1126`, `405→465`) and the hatch-background words stayed dirty
+anyway. The mechanism is kept, tested (`SmallTextFirstTests`, 5) and flagged
+for A/B on a photo set before any default flip.
+
+**Tests.** `tests/test_aero_rec_stage.py::SmallTextFirstTests` (5): reorder
+at 11 px, no reorder at 40 px / at threshold 24 px, disabled keeps original,
+no upscale variant falls back to original. Suite 856/856 OK.
+
+## C41 — Digit-safe language routing (unconditional), 21/12/2026
+
+**Context.** Same image, routing-only leg (VietOCR probe, `--language-routing`,
+original-first): probe overwrote correct first-pass digits with wrong ones
+(`1120→1129`, `965/485/405→a/5`). The existing protection
+(`corroborate_letters` + `output_minimum`, rec_stage route block) does block
+digit mismatch — but defaults OFF, so the app path published probe digits.
+
+**Change.** In the routing block: when the probe's digit multiset differs
+from the first pass (`_digits` compare, C37 helper), the routed candidate is
+still created and the `language_routing_digit_mismatch` warning +
+`digit_mismatch_routed_firstpass` reason are recorded, but the consensus
+stays the first pass — probe text is evidence, never the published row on a
+digit conflict. Word/diacritic mismatches still route as before (that is the
+point of routing); only the digit axis is made unconditional: digits are
+deterministic content, a probe digit error means the probe misread.
+
+**Effect on 3.jpg (one variable vs C40-free baseline leg).** Digits restored
+6/6 (`1120, 965, 875, 950, 485, 405`) while routing vi gains kept
+(`PPHÒNG NGŨ`, `KHUNG NHÔNG`, `LƯỚI CHỐNG MUỐI TỰ CUỐN`). Artifact:
+`data/verify/cad3_c41.json` (vs `cad3_routing_only.json` pre-fix).
+
+**Tests.** `tests/test_aero_language_routing.py::
+test_digit_mismatch_keeps_firstpass_consensus` (new); existing
+`test_digit_mismatch_flagged`, `test_app_keeps_first_read_for_digit_change_or_below_minimum`
+unchanged. Suite 856/856 OK.
+
+**Residual on this file.** Hatch-background 11 px words (`LƯỚI NHỰA`,
+`KHUNG NHÔM`, `DÂY KÉO`) remain far from GT at raw-engine level in every leg
+tried (paddle original, paddle upscale, VietOCR probe). The operator CSV's
+clean `new` column matches the correction-layer quality (lexicon/LLM diacritic
+module), not raw OCR — wiring that layer over AERO rows is the proposed next
+step, not implemented here.
+
+## C42 — LLM correction layer on AERO rows (gated, no lexicon), 21/12/2026
+
+**Context.** Operator directive 21/12/2026: drop the lexicon/TERMS direction
+entirely, improve the algorithm instead. The bounded_compare evidence leg on
+3.jpg showed no raw engine reads hatch-background 11 px words correctly
+(paddle `LUCK NMITA` 0.55, vietocr `LOCK NGIPA` 0.43; digits agree across all
+engines). The repo's existing correction machinery — `core/ai/ocr_diacritic.py`
+(diacritic pass + missing-char fill pass, skeleton/digit veto gates, Ollama
+VLM) — is algorithmic, not a dictionary, and is already shipped in the app
+behind `SILVER_OCR_LLM_DIACRITIC=1` for legacy rows.
+
+**Change.** `core/aero/compat.py` gains `_llm_fixer()` (process-cached
+`DiacriticFixer`, same env gate as legacy `image_reader`: `SILVER_OCR_LLM_DIACRITIC=1`,
+`_MODEL` default qwen3.5:4b, `_AUDIT`, `_LIMIT`) and `_apply_llm_fix(rows, path)`
+(wraps `fix_image`; never raises — any failure returns original rows). Call
+sites: `LegacyCompatAdapter.image()` (source path) and `_pdf()` (captured
+render path; PDF rows carry `pdf_pixels_216dpi` so `fix_image` runs the
+diacritic pass only — crop-based fill requires `image_pixels` boxes). No
+lexicon, no TERMS insertion on the AERO side; the gates in
+`ocr_diacritic` remain the only authority on what may be patched.
+
+**Probe (real Ollama qwen3.5:4b, 26 rows from `cad3_c41.json`).** An
+environment blocker appeared mid-day — `torch` had been removed from the
+Python 3.12 install (paddleocr DET preloads torch → `init_failed:
+paddle_import_failed` → 0 rows via both `run_ocr` and the CLI) and
+`scikit-image` was absent (controller text-presence hints `unavailable`;
+6 suite failures). Operator chose to reinstall: `torch 2.16.0+cpu` +
+`scikit-image 0.26.0` restored; suite back to **861/861 OK**. The probe fed
+the published controller rows through `_apply_llm_fix` directly: 0/26
+contents changed; 4 rows flagged `llm_mark_conflict` + `needs_review`
+(`BỘ LÒ M CUON`, `LUCH NEIDAL`, `BAY ERO`, `PPHÒNG NGŨ`). Audit
+(`data/verify/c42_audit.jsonl`, 36 entries) shows VLM crop reads are mixed —
+`DÂY KÉO` read correctly twice, but `BỌ LÒ XO CUỐN`, `KIMONG NEDOM`,
+`PHÒNG NGỮ` differ from GT — and every patch was vetoed by the skeleton /
+word-count gates because the raw reads were too corrupted for conservative
+correction. Artifact: `data/verify/c42_rows_probe.json`.
+
+**App-path run after env fix (routing + C42, `SILVER_OCR_LLM_DIACRITIC=1`,
+qwen3.5:4b).** 26 rows, 0 fallbacks. Correction applied real changes:
+diacritic pass `BO LÒ XO CUN → BO LÒ XO CUỐN` (×2, legal diacritic-only
+edit); fill pass `LIAK NE → LIAK NENJA`, `KENG NEM → KENG NEDOM` (both also
+carrying VLM disagreements → `llm_mark_conflict` + `needs_review`, published
+unforced). 4 rows flagged for review, none forced. Digits 6/6 intact
+(`1120, 965, 875, 950, 485, 405`) — C41 digit-safety holds through the app
+path. Audit: `data/verify/c42_app_audit.jsonl`.
+
+**Conclusion.** The seam works end to end (gate on/off, conflict marking,
+audit, fail-open) both through the artifact probe and the live app path. On
+3.jpg the correction layer yields small real gains (`CUỐN` diacritics, fill
+with review flags) but the hatch-background 11 px words stay far from GT —
+consistent with the empirical wall: they need better input pixels
+(super-resolution or texture suppression), not looser gates. Loosening the
+veto gates to accept the mixed VLM reads would publish wrong text; A3
+forbids that. Next candidate improvements, in order of evidence strength:
+(1) hatch-aware preprocessing experiment for 11 px words; (2) ranking
+tie-break by diacritic richness inside agreement groups (title region:
+vietocr member 1 edit from GT vs tesseract member 2 edits) — small,
+testable, needs operator sign-off. Runtime environment (torch CPU +
+scikit-image) restored 21/12/2026; suite 861/861.
+
+**Tests.** `tests/test_aero_integration.py::LLMFixGateTests` (5 tests):
+gate closed by default, stub fixer applies + `llm_before` kept, fixer
+exception keeps original rows (identity), empty rows short-circuit, image
+seam applies fix when gate open.
+
+## C43 — Bicubic upscale evidence (crops AND full image), rejected, 21/12/2026
+
+**Context.** Operator asked whether raising DPI helps the 11 px hatch words
+on 3.jpg (728×718 px @ 96 DPI). Two interpolation legs compared against the
+C41 baseline (routing on, no LLM).
+
+**Leg 1 — bicubic on crops at the rec rung (C40, `INTER_CUBIC` 4×,
+rec_stage.py ladder).** Sharp digits broke (`1120→1126`, `405→465`); hatch
+words unchanged (garbage). Already recorded in C40; default OFF.
+
+**Leg 2 — bicubic on the full image before DET (`cv2.resize` 4×
+`INTER_CUBIC`, JPEG q97, then `run_ocr`).** Strictly worse than baseline:
+rows 26 → 96 with heavy duplication (`965`×4, `875`×4, `1000`×2 — the last
+two are hallucinated digits absent from GT; plus `3`, `—` junk rows). The
+title lost all diacritics and truncated (`LƯỚI CHỐNG MUỐI TỰ CUỐN` →
+`LUI CHÓNG MUI T`); hatch words stayed garbage (`KHUAG NEbMK`, `LIAON
+MERÇA`). GT digits 6/6 survived but intermixed with fabricated numbers.
+Mechanism: larger DET scale + tile overlap → duplicate detections;
+interpolation softening → paddle drops diacritics; amplified noise →
+false-positive rows. Artifact: `data/verify/c42_bicubic4x_rows.json`.
+
+**Conclusion.** DPI is metadata (no effect); pixel interpolation — at crop
+or full-image level — does not recover unresolved strokes and actively
+harms digits, diacritics, and precision. The resolution wall on hatch
+background stands: the remaining candidate is hatch-aware texture
+suppression (C42 follow-up 1), not upscaling.

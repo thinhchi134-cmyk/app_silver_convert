@@ -41,7 +41,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core.aero import AERO_VERSION  # noqa: E402
-from core.aero.metrics import summarize_region_values  # noqa: E402
+from core.aero.imaging.metrics import summarize_region_values  # noqa: E402
 from core.aero.types import AeroConfig, sha256_file  # noqa: E402
 
 DEFAULT_OUT_DIR = Path("data/benchmarks/phase03-sanity20")
@@ -63,7 +63,7 @@ def _load_config(path: str | None) -> AeroConfig:
 
 
 def _load_detector_config(path: str | None, device: str):
-    from core.aero.detection import DetectorConfig
+    from core.aero.regions.detection import DetectorConfig
     if path:
         cfg = DetectorConfig.from_dict(
             json.loads(Path(path).read_text(encoding="utf-8")))
@@ -147,12 +147,12 @@ def _gpu_versions() -> dict:
 
 def _cmd_detect(args) -> int:
     from core.aero.controller import plan_from_outcome
-    from core.aero.det_paddle_ppocr import PaddlePPDetAdapter, SCORE_SEMANTICS
-    from core.aero.detect_stage import run_detection
-    from core.aero.detection import DetectorConfig
-    from core.aero.inference_cache import InferenceCache
-    from core.aero.loader import load_image
-    from core.aero.residual import build_residual_report
+    from core.aero.regions.det_paddle_ppocr import PaddlePPDetAdapter, SCORE_SEMANTICS
+    from core.aero.regions.detect_stage import run_detection
+    from core.aero.regions.detection import DetectorConfig
+    from core.aero.recognizers.inference_cache import InferenceCache
+    from core.aero.imaging.loader import load_image
+    from core.aero.regions.residual import build_residual_report
 
     config = _load_config(args.config)
     detector_config = _load_detector_config(args.detector_config, args.device)
@@ -271,9 +271,9 @@ def _legacy_rows() -> dict | None:
 
 
 def _cmd_detect_manifest(args) -> int:
-    from core.aero.det_paddle_ppocr import PaddlePPDetAdapter, SCORE_SEMANTICS
-    from core.aero.detect_stage import run_detection
-    from core.aero.inference_cache import InferenceCache
+    from core.aero.regions.det_paddle_ppocr import PaddlePPDetAdapter, SCORE_SEMANTICS
+    from core.aero.regions.detect_stage import run_detection
+    from core.aero.recognizers.inference_cache import InferenceCache
 
     base_config = _load_config(args.config)
     detector_config = _load_detector_config(args.detector_config, args.device)
@@ -294,7 +294,7 @@ def _cmd_detect_manifest(args) -> int:
 
     # adapter dùng chung — init MỘT lần (ghi nhận init latency; các mode sau
     # inference ở trạng thái warm model, ghi rõ trong report)
-    from core.aero.detectors import DetectorInitError
+    from core.aero.regions.detectors import DetectorInitError
     adapter = PaddlePPDetAdapter(detector_config)
     try:
         adapter.initialize()

@@ -28,6 +28,7 @@ from core.processing.job_history import checkpoint_path, job_identity, lock_job
 from core.processing.record_progress import emit_record
 from core.processing.source_protection import guard_destination, verify_source
 from core.processing.proposed_labels import label_batch, write_report
+from core.processing.image_outputs import MARKER, batch_folders, split_images
 from core.ocr.tesseract_engine import TesseractReader, find_tesseract
 
 
@@ -284,12 +285,14 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
     if options.resume:
         log_event(log, f"Tiếp tục job. Đã hoàn tất {len(completed)}/{len(jobs)} lô.")
         for batch, _, directory in jobs:
-            if batch["batch_id"] in completed and not (directory / "errors.jsonl").is_file():
-                save_batch_errors(directory)
+            if batch["batch_id"] in completed:
+                for folder in batch_folders(directory):
+                    if not (folder / "errors.jsonl").is_file():
+                        save_batch_errors(folder)
         summarize_errors(job, jobs, completed)
     for number, (batch, template, directory) in enumerate(jobs, 1):
         if batch["batch_id"] in completed:
-            if not (directory / "silver_filled.jsonl").is_file():
+            if not all((folder / "silver_filled.jsonl").is_file() for folder in batch_folders(directory)):
                 raise ValueError(f"Thiếu kết quả của lô đã đánh dấu hoàn tất: {batch['batch_id']}")
             continue
         matched = match_counts.get(batch["batch_id"], batch["record_count"])
@@ -302,7 +305,9 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
             return pause_job(output, job, jobs, completed, checkpoint, state, log)
         labeling = state.get("label_batch") == batch["batch_id"]
         if directory.exists() and not labeling:
-            retain_partial(output, directory)
+            for folder in list(batch_folders(directory)):
+                if folder.exists():
+                    retain_partial(output, folder)
         project = batch["project"] if layout else None
         if project:
             progress("project", name=project, number=project_positions[project],
@@ -315,7 +320,8 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
             else:
                 calls = process_batch(options, raw, oda, tesseract, batch, template, directory, number, len(jobs), log, remaining,
                                       pause_file=output / FILE_PAUSE_REQUEST, reuse=reuse)
-            if options.proposed_labels or options.agents:
+            published = labeling and (directory / MARKER).is_file()
+            if (options.proposed_labels or options.agents) and not published:
                 state.pop("paused_batch", None)
                 state.update(label_batch=batch["batch_id"], label_batch_calls=calls, status="running")
                 save_json(checkpoint, state)
@@ -341,24 +347,30 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                     if options.proposed_labels:
                         write_report(output, jobs, completed, batch["batch_id"])
                     return pause_job(output, job, jobs, completed, checkpoint, state, log)
-                filled = directory / "silver_filled.jsonl"
-                for stage, folder in (("index", "search"), ("finalize", "handoff")):
-                    if (directory / folder).exists():
-                        retain_partial(output, directory / folder)
-                    args = [stage, "build"] if stage == "index" else [stage]
-                    run_command([sys.executable, "-m", "silver_transfer", *args,
-                                 "--silver", str(filled), "--raw-root", str(raw),
-                                 "--out", str(directory / folder)], log, cwd=ENGINE)
-                if batch["processing_group"] == "anh-ocr":
-                    for previous in directory.glob("anh-*-part-*.jsonl"):
-                        retain_partial(output, previous)
-                    run_command(["node", str(ENGINE / "split_image_ocr_results.mjs"), str(filled)], log)
                 if options.proposed_labels:
                     write_report(output, jobs, completed | {batch["batch_id"]})
-            if options.agents or batch["processing_group"] in {"anh-ocr", "pdf"}:
+            if not published and (options.agents or batch["processing_group"] in {"anh-ocr", "pdf"}):
                 from core.processing.ocr_review import export_clean_content
                 export_clean_content(directory / "silver_filled.jsonl")
-            save_batch_errors(directory)
+            if batch["processing_group"] == "anh-ocr":
+                other = split_images(directory)
+                log_event(log, f"Ảnh không có chữ OCR: {other}")
+            for part in batch_folders(directory):
+                silver = part / "silver_filled.jsonl"
+                if options.aero and batch["processing_group"] in {"anh-ocr", "pdf", "archive"}:
+                    from core.processing.ocr_review import export_aero_content
+                    base = part / "silver_base.jsonl"
+                    if base.is_file():
+                        final = export_aero_content(base)
+                        log_event(log, f"AERO content: {final}")
+                if (options.proposed_labels or options.agents or batch["processing_group"] == "anh-ocr") and silver.stat().st_size:
+                    for args, folder in ((["index", "build"], "search"), (["finalize"], "handoff")):
+                        if (part / folder).exists():
+                            retain_partial(output, part / folder)
+                        run_command([sys.executable, "-m", "silver_transfer", *args,
+                                     "--silver", str(silver), "--raw-root", str(raw),
+                                     "--out", str(part / folder)], log, cwd=ENGINE)
+                save_batch_errors(part)
             if options.vlm_limit:
                 remaining -= calls
         except (OSError, subprocess.CalledProcessError) as error:
@@ -391,9 +403,11 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         save_json(checkpoint, state)
         if options.proposed_labels or options.agents:
             (directory / "labels.input.jsonl").unlink(missing_ok=True)
-        progress("jsonl_saved", path=str(directory / "silver_filled.jsonl"))
-        if os.environ.get("SILVER_PROGRESS") == "1":
-            filled = directory / "silver_filled.jsonl"
+        for part in batch_folders(directory):
+            filled = part / "silver_filled.jsonl"
+            progress("jsonl_saved", path=str(filled))
+            if os.environ.get("SILVER_PROGRESS") != "1":
+                continue
             with filled.open(encoding="utf-8-sig") as stream:
                 for line in stream:
                     if line.strip():
@@ -480,7 +494,7 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
         args.extend(["--oda-path", str(oda)])
     if getattr(options, "archive_temp_dir", None):
         args.extend(["--archive-temp-dir", str(options.archive_temp_dir)])
-    if use_vlm or options.proposed_labels or options.agents:
+    if group == "anh-ocr" or options.proposed_labels or options.agents:
         args.append("--defer-handoff")
     if ai_budget_available and not (options.agents and "spell" in options.agents["roles"]):
         args.extend([
@@ -613,19 +627,12 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
                   f"File tương tự: {similar_info.get('records_with_similar', 0)}/"
                   f"{similar_info.get('records', 0)} record có similar_files "
                   f"trong {similar_info.get('folders', 0)} folder chung")
-    if use_vlm or options.proposed_labels or options.agents:
+    if group == "anh-ocr" or options.proposed_labels or options.agents:
         from core.processing.ocr_review import separate_image_ocr_details
 
         separate_image_ocr_details(filled)
     if options.proposed_labels or options.agents:
         return calls
-    if use_vlm:
-        for args, folder in ((["index", "build"], "search"), (["finalize"], "handoff")):
-            run_command([sys.executable, "-m", "silver_transfer", *args,
-                         "--silver", str(filled), "--raw-root", str(raw),
-                         "--out", str(directory / folder)], log, cwd=ENGINE)
-    if group == "anh-ocr":
-        run_command(["node", str(ENGINE / "split_image_ocr_results.mjs"), str(filled)], log)
     log_event(log, f"Silver JSONL: {filled}")
     return calls
 

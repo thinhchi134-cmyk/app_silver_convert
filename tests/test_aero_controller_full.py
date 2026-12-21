@@ -24,7 +24,7 @@ from core.aero.controller import (
     ControllerOptions,
     run_ocr,
 )
-from core.aero.recognition import RecognitionBudget
+from core.aero.recognizers.recognition import RecognitionBudget
 from core.aero.types import AeroConfig
 
 
@@ -622,7 +622,7 @@ class DeterminismTests(unittest.TestCase):
 
     def test_pack_hash_excludes_latency(self):
         # transitions_hash phải tất định kể cả khi latency_ms thay đổi
-        from core.aero.detection import sha256_json
+        from core.aero.regions.detection import sha256_json
         res = run_ocr("dummy.png", prepared=make_prepared(),
                       recognize_fn=lambda *a, **k: make_recognized(),
                       verify_fn=lambda *a, **k: make_verified(),

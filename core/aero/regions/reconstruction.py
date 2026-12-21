@@ -12,12 +12,12 @@ import numpy as np
 from PIL import Image
 from shapely.errors import GEOSException
 
-from core.aero.arbitrate_stage import rss, boundary
-from core.aero.arbitration import candidate_from_dict
-from core.aero.arbitration_geometry import (GeometryBudget, HardLimit, prepare_polygon,
+from core.aero.regions.arbitrate_stage import rss, boundary
+from core.aero.regions.arbitration import candidate_from_dict
+from core.aero.regions.arbitration_geometry import (GeometryBudget, HardLimit, prepare_polygon,
                                             spatial_pairs, polygon_measurements)
-from core.aero.detection import sha256_json
-from core.aero.transforms import TransformChain
+from core.aero.regions.detection import sha256_json
+from core.aero.imaging.transforms import TransformChain
 
 
 @dataclass(frozen=True)

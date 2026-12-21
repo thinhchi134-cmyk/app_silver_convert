@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from core.aero.detection import candidate_boundary
+from core.aero.regions.detection import candidate_boundary
 
 
 def migrate(source, target):

@@ -37,6 +37,16 @@ def sample_array(w: int = 240, h: int = 320) -> np.ndarray:
 
 
 class ControllerTests(unittest.TestCase):
+    def test_exact_duplicates_preserve_verified_source_and_other_locations(self):
+        from core.aero.controller import _finalize_rows
+        def row(x, state):
+            return dict(text="XYZ", bbox=[x, 0, x+5, 10], state=state,
+                        provenance={"source": state})
+        rows = _finalize_rows([row(1, "review_required"), row(1, "verified"),
+                               row(20, "review_required")])
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["provenance"]["source"], "verified")
+        self.assertEqual(len(rows[0]["provenance"]["duplicates"]), 1)
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
@@ -249,7 +259,7 @@ class IsolationTests(unittest.TestCase):
     FORBIDDEN_CORE_SUB = {"ocr", "processing", "pipeline", "agents"}
 
     def test_aero_package_does_not_import_legacy(self):
-        for py in sorted((REPO_ROOT / "core" / "aero").glob("*.py")):
+        for py in sorted((REPO_ROOT / "core" / "aero").rglob("*.py")):
             tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
             # 1) không paddle import nào được nằm ở top-level (phải lazy)
             top_level_imports = [n for stmt in tree.body

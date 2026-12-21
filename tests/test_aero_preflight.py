@@ -7,11 +7,11 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from core.aero.detection import candidate_boundary, DetectionBudget, DetectorConfig
-from core.aero.det_paddle_ppocr import checkpoint_digest, PaddlePPDetAdapter
-from core.aero.detectors import DetectorInferenceError, DetectorInput, create_detector
-from core.aero.detect_stage import run_detection
-from core.aero.inference_cache import InferenceCache
+from core.aero.regions.detection import candidate_boundary, DetectionBudget, DetectorConfig
+from core.aero.regions.det_paddle_ppocr import checkpoint_digest, PaddlePPDetAdapter
+from core.aero.regions.detectors import DetectorInferenceError, DetectorInput, create_detector
+from core.aero.regions.detect_stage import run_detection
+from core.aero.recognizers.inference_cache import InferenceCache
 from core.aero.types import AeroConfig
 from test_aero_detect_stage import FakeDetectorAdapter
 
@@ -38,7 +38,7 @@ class PreflightTests(unittest.TestCase):
         self.assertIn('plan_empty_scale_filter', r.report.partial_reasons)
 
     def test_default_registry_and_missing_checkpoint(self):
-        with patch('core.aero.detectors._ADAPTER_REGISTRY', {}):
+        with patch('core.aero.regions.detectors._ADAPTER_REGISTRY', {}):
             self.assertIsInstance(create_detector('paddle_ppocr_det'), PaddlePPDetAdapter)
             r = run_detection(self.path, detector_config=DetectorConfig(model_dir=str(self.path / 'missing')))
         self.assertEqual(r.state, 'failed')
@@ -74,7 +74,7 @@ class PreflightTests(unittest.TestCase):
 
     def test_actual_pixels_participate_in_key(self):
         from dataclasses import replace
-        from core.aero.tile_provider import TileProvider
+        from core.aero.imaging.tile_provider import TileProvider
         cache = InferenceCache(); ad = FakeDetectorAdapter()
         run_detection(self.path, config=self.cfg, adapter=ad, cache=cache)
         original = TileProvider.materialize
@@ -95,8 +95,8 @@ class PreflightTests(unittest.TestCase):
             ad.run_batch([DetectorInput('x', np.zeros((10,10,3),dtype=np.uint8))])
 
     def test_tile_transform_origin_matches_actual_raster_crop(self):
-        from core.aero.resolution import PlannerInput, plan_resolution
-        from core.aero.transforms import TransformChain
+        from core.aero.imaging.resolution import PlannerInput, plan_resolution
+        from core.aero.imaging.transforms import TransformChain
         plan = plan_resolution(PlannerInput(image_sha256='x', normalized_size=(10503,6000)),
                                AeroConfig()).plan
         for tile in plan.tiles:

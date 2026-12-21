@@ -15,13 +15,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.aero.coverage import validate_coverage  # noqa: E402
-from core.aero.resolution import (  # noqa: E402
+from core.aero.regions.coverage import validate_coverage  # noqa: E402
+from core.aero.imaging.resolution import (  # noqa: E402
     BUDGET_ENFORCEMENT, LEGACY_TILE_OVERLAP, LEGACY_TILE_SIZE, PlannerInput,
     ResolutionBudget, execution_order, generate_tile_grid, plan_resolution,
     tile_content_key,
 )
-from core.aero.transforms import TransformChain  # noqa: E402
+from core.aero.imaging.transforms import TransformChain  # noqa: E402
 from core.aero.types import AeroConfig  # noqa: E402
 
 SHA = "ab" * 32

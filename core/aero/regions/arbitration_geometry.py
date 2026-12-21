@@ -12,7 +12,7 @@ from shapely.geometry import Polygon, box
 from shapely.strtree import STRtree
 from shapely.errors import GEOSException
 
-from core.aero.arbitration import PolygonRelation
+from core.aero.regions.arbitration import PolygonRelation
 
 
 class HardLimit(Exception):

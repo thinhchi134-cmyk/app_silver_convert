@@ -16,8 +16,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from core.aero.verify_stage import verify_regions
-from core.aero.verification import (
+from core.aero.quality.verify_stage import verify_regions
+from core.aero.quality.verification import (
     STATUS_INFERRED,
     STATUS_UNRESOLVED,
     STATUS_VERIFIED,
@@ -167,6 +167,12 @@ class VerifiedOnlyFromRereadTests(unittest.TestCase):
 
 
 class AgreementDictionaryTests(unittest.TestCase):
+    def test_default_never_reads_terms(self):
+        from unittest.mock import patch
+        with patch("core.aero.quality.verify_stage.load_terms", side_effect=AssertionError):
+            result = verify_regions(payload([cand("r1", "paddle_rec", "TU VAN")]))
+        self.assertFalse(result.report.dictionary_sources)
+        self.assertFalse(result.verifications[0].proposals)
 
     def test_agreement_alone_is_inferred_not_verified(self):
         res = verify_regions(payload([
@@ -179,7 +185,7 @@ class AgreementDictionaryTests(unittest.TestCase):
 
     def test_dictionary_proposal_is_inferred(self):
         res = verify_regions(payload([cand("r1", "paddle_rec", "TU VAN")]),
-                             VerifyOptions())
+                             VerifyOptions(enable_dictionary=True))
         v = res.verifications[0]
         self.assertEqual(v.status, STATUS_INFERRED)
         dict_props = [p for p in v.proposals if p.gate == "dictionary_skeleton"]
@@ -265,8 +271,8 @@ class InvariantsTests(unittest.TestCase):
     def test_deterministic_output(self):
         data = payload([cand("r1", "paddle_rec", "TU VAN"),
                         cand("r2", "paddle_rec", "MẶT BẲNG")])
-        res1 = verify_regions(copy.deepcopy(data), VerifyOptions())
-        res2 = verify_regions(copy.deepcopy(data), VerifyOptions())
+        res1 = verify_regions(copy.deepcopy(data), VerifyOptions(enable_dictionary=True))
+        res2 = verify_regions(copy.deepcopy(data), VerifyOptions(enable_dictionary=True))
         self.assertEqual(res1.to_dict(), res2.to_dict())
         ids1 = [p.proposal_id for v in res1.verifications for p in v.proposals]
         ids2 = [p.proposal_id for v in res2.verifications for p in v.proposals]
@@ -274,7 +280,7 @@ class InvariantsTests(unittest.TestCase):
         self.assertTrue(ids1)
 
     def test_object_input_real_rec_candidate(self):
-        from core.aero.recognition import RecCandidate
+        from core.aero.recognizers.recognition import RecCandidate
         c = RecCandidate(rec_id="r1", region="original:aa:1", engine="paddle_rec",
                          model_card_version={}, text="MẶT BẰNG", confidence_raw=0.9,
                          confidence_calibrated=None,

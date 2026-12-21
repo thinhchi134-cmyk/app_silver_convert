@@ -60,7 +60,7 @@ class InputPage(Page):
         self.llm_model.setEnabled(False)
         self.llm_fix.toggled.connect(self.llm_model.setEnabled)
         self.aero = QCheckBox("OCR engine AERO (thử nghiệm) — đọc ảnh và PDF bằng pipeline V2")
-        self.aero.setToolTip("Bật AERO cho ảnh và trang PDF cần OCR; "
+        self.aero.setToolTip("AERO tự dùng VietOCR cho tiếng Việt và Tesseract cho chữ khác khi có model. "
                              "PDF vẫn ưu tiên chữ có sẵn. Lỗi OCR sẽ tự fallback về legacy. "
                              "Tắt (mặc định) = legacy Tesseract/VietOCR.")
         self.font_fix = QCheckBox("Agent font: khôi phục chữ hỏng bảng mã cũ (VNI/TCVN3/SHX)")

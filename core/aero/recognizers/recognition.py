@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from core.aero.detection import sha256_json
+from core.aero.regions.detection import sha256_json
 from core.aero.types import jsonable
 
 REC_VERSION = "aero-recognition-07"
@@ -166,6 +166,16 @@ class RecognitionOptions:
     # |orientation_deg| >= góc này TỒN tại variant deskew/rectify có buffer,
     # ladder đặt variant rectified lên đầu. None = tắt (original luôn đầu).
     deskew_first_angle_deg: float | None = 2.0
+    # Small-text-first (C40): cùng lỗi cấu trúc với C38 nhưng trục chiều cao —
+    # original chữ nhỏ (< ngưỡng px) đọc ra garbage KHÔNG rỗng (acceptable=True)
+    # nên chặn rung 'upscale'/'context*' phái sinh. Khi original cao dưới ngưỡng
+    # và tồn tại variant upscale/context có buffer, ladder đặt nó lên đầu.
+    # MẶC ĐỊNH None = tắt: A/B trên ảnh CAD 3.jpg (21/12) cho thấy rung upscale
+    # làm SAI số nét sắc (1120→1126, 405→465) mà chữ trên nền gạch vẫn không
+    # sạch — chờ A/B chứng minh trên tập ảnh khác trước khi bật default.
+    upscale_first_height_px: float | None = None
+    corroborate_letters: bool = False
+    output_minimum: float = 0.0
 
     def __post_init__(self):
         if self.policy not in REC_POLICIES:

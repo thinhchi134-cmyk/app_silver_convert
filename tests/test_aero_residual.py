@@ -10,17 +10,17 @@ from pathlib import Path
 from PIL import Image
 
 from core.aero.controller import plan_from_outcome
-from core.aero.detection import (
+from core.aero.regions.detection import (
     DetectionBudget,
     DetectorCapabilities,
     DetectorConfig,
     DetectorIdentity,
 )
-from core.aero.detect_stage import run_detection
-from core.aero.detectors import BaseDetectorAdapter, DetectorRawResult
-from core.aero.inference_cache import InferenceCache
-from core.aero.loader import load_image
-from core.aero.residual import build_residual_report
+from core.aero.regions.detect_stage import run_detection
+from core.aero.regions.detectors import BaseDetectorAdapter, DetectorRawResult
+from core.aero.recognizers.inference_cache import InferenceCache
+from core.aero.imaging.loader import load_image
+from core.aero.regions.residual import build_residual_report
 from core.aero.types import AeroConfig
 
 FAR_BOX = ((50.0, 50.0), (90.0, 50.0), (90.0, 70.0), (50.0, 70.0))
@@ -57,7 +57,7 @@ class FakeResidualDetector(BaseDetectorAdapter):
     def run_batch(self, inputs):
         self.calls += 1
         if self.fail_on_call is not None and self.calls == self.fail_on_call:
-            from core.aero.detectors import DetectorInferenceError
+            from core.aero.regions.detectors import DetectorInferenceError
             raise DetectorInferenceError("fake_oom", "giả lập")
         return [DetectorRawResult(key=i.key, polygons=(self.box,), scores=(0.9,),
                                   input_size=(int(i.array.shape[1]),

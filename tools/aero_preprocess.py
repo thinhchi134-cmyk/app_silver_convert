@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from core.aero.preprocessing import preprocess,PreprocessingConfig
+from core.aero.imaging.preprocessing import preprocess,PreprocessingConfig
 from tools.aero_arbitrate import save
 
 

@@ -9,8 +9,8 @@ from __future__ import annotations
 import numpy as np
 from PIL import Image
 
-from core.aero.geometry import CoordinateMapper, aspect_preserving_resize
-from core.aero.metrics import (
+from core.aero.imaging.geometry import CoordinateMapper, aspect_preserving_resize
+from core.aero.imaging.metrics import (
     global_quality,
     gradient_stats,
     laplacian_variance,

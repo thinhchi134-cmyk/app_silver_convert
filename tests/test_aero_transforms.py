@@ -13,8 +13,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.aero.geometry import CoordinateMapper  # noqa: E402
-from core.aero.transforms import (  # noqa: E402
+from core.aero.imaging.geometry import CoordinateMapper  # noqa: E402
+from core.aero.imaging.transforms import (  # noqa: E402
     IDENTITY, TransformChain, compose, determinant, invert,
     resize_transform, scale_transform, translate_transform,
 )

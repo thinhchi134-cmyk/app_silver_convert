@@ -5,7 +5,7 @@ Chạy: .venv-gpu/Scripts/python.exe -m unittest discover -s tests
 import json
 import unittest
 
-from core.aero.detection import (
+from core.aero.regions.detection import (
     DETECTION_VERSION,
     PASS_ROLE_PRIMARY,
     RAW_ACCESS_ENGINE_FILTERED,
@@ -26,8 +26,8 @@ from core.aero.detection import (
     polygon_bbox,
     validate_engine_polygon,
 )
-from core.aero.geometry import CoordinateMapper
-from core.aero.resolution import PlannerInput, plan_resolution
+from core.aero.imaging.geometry import CoordinateMapper
+from core.aero.imaging.resolution import PlannerInput, plan_resolution
 from core.aero.types import AeroConfig
 
 QUAD = ((10.0, 20.0), (110.0, 20.0), (110.0, 50.0), (10.0, 50.0))

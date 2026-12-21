@@ -29,7 +29,7 @@ deterministic (không timestamp).
 """
 from __future__ import annotations
 
-from core.aero.recovery import (
+from core.aero.quality.recovery import (
     CLASS_BOUNDARY_CLIPPING,
     CLASS_DETECTOR_OMISSION,
     CLASS_OPAQUE_OCCLUSION,
@@ -60,7 +60,7 @@ from core.aero.recovery import (
 from core.aero.types import EventLevel, ProcessingState
 
 # make_event reuse từ Phase 08 (cùng shape AeroEvent)
-from core.aero.verification import make_event
+from core.aero.quality.verification import make_event
 
 
 def _get(obj, name, default=None):
@@ -201,7 +201,7 @@ def _build_default_recognize(adapters):
     tiên (thứ tự insertion của dict — deterministic), initialize idempotent."""
     if not adapters:
         return None
-    from core.aero.rec_adapters import RecInput, RecAdapterError
+    from core.aero.recognizers.rec_adapters import RecInput, RecAdapterError
     pool = {}
     for name, adapter in adapters.items():
         try:
@@ -239,7 +239,7 @@ def _build_default_redetect(source_array, det_adapters, margin):
     if source_array is None or not det_adapters:
         return None
     import numpy as np
-    from core.aero.detectors import DetectorInput
+    from core.aero.regions.detectors import DetectorInput
     pool = {}
     for name, adapter in det_adapters.items():
         try:

@@ -7,8 +7,8 @@ import statistics
 import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from core.aero.arbitrate_stage import replay
-from core.aero.arbitration import ArbitrationConfig
+from core.aero.regions.arbitrate_stage import replay
+from core.aero.regions.arbitration import ArbitrationConfig
 
 
 def save(path, data):

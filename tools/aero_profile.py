@@ -40,7 +40,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.aero import AERO_VERSION  # noqa: E402
 from core.aero.controller import AERO_PROFILE_VERSION, profile_image  # noqa: E402
-from core.aero.metrics import summarize_region_values  # noqa: E402
+from core.aero.imaging.metrics import summarize_region_values  # noqa: E402
 from core.aero.types import AeroConfig, ProcessingState, sha256_file  # noqa: E402
 
 DEFAULT_OUT_DIR = Path("data/benchmarks/phase01-sanity20")
@@ -303,7 +303,7 @@ def _plan_summary(payload: dict) -> dict | None:
 def _materialize_tiles(result, image, k: int) -> dict:
     """Materialize tối đa k tile/scale từ PlanResult (đối tượng) + ảnh normalized.
     Mảng numpy chỉ sống in-process; chỉ metadata được trả về."""
-    from core.aero.tile_provider import TileProvider
+    from core.aero.imaging.tile_provider import TileProvider
 
     plan = result.plan
     if plan is None:
@@ -349,7 +349,7 @@ def _cmd_plan(args) -> int:
 
 def _cmd_plan_manifest(args) -> int:
     from core.aero.controller import plan_image
-    from core.aero.loader import load_image
+    from core.aero.imaging.loader import load_image
 
     materialize_k = max(0, int(args.materialize or 0))
     config = _load_config(args.config)
@@ -468,9 +468,9 @@ def _cmd_plan_manifest(args) -> int:
 def _cmd_coords_diagnose(args) -> int:
     """Kiểm tra round-trip tọa độ tile: chain inverse, raster overshoot, mapper."""
     from core.aero.controller import plan_from_outcome
-    from core.aero.geometry import CoordinateMapper
-    from core.aero.loader import load_image
-    from core.aero.transforms import TransformChain
+    from core.aero.imaging.geometry import CoordinateMapper
+    from core.aero.imaging.loader import load_image
+    from core.aero.imaging.transforms import TransformChain
 
     config = _load_config(args.config)
     outcome = load_image(args.image, config)
@@ -563,8 +563,8 @@ def _cmd_coords_diagnose(args) -> int:
 def _cmd_tile_bench(args) -> int:
     """Đo materialization bounded (batch) trên một ảnh — metadata-only."""
     from core.aero.controller import plan_from_outcome
-    from core.aero.loader import load_image
-    from core.aero.tile_provider import TileProvider
+    from core.aero.imaging.loader import load_image
+    from core.aero.imaging.tile_provider import TileProvider
 
     config = _load_config(args.config)
     outcome = load_image(args.image, config)
@@ -589,7 +589,7 @@ def _cmd_tile_bench(args) -> int:
     provider = TileProvider(outcome.image,
                             max_cached_scales=1,
                             materialization_time_budget_seconds=None)
-    from core.aero.resolution import execution_order
+    from core.aero.imaging.resolution import execution_order
 
     scales_by_id = {s.scale_id: s for s in result.plan.scales}
     order = getattr(args, "order", "grouped")

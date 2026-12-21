@@ -46,13 +46,13 @@ from pathlib import Path
 
 import numpy as np
 
-from core.aero.detection import (
+from core.aero.regions.detection import (
     RAW_ACCESS_ENGINE_FILTERED,
     DetectorCapabilities,
     DetectorConfig,
     DetectorIdentity,
 )
-from core.aero.detectors import (
+from core.aero.regions.detectors import (
     BaseDetectorAdapter,
     DetectorError,
     DetectorInferenceError,

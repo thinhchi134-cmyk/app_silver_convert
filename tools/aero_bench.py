@@ -120,8 +120,7 @@ def cmd_run(args) -> int:
     aero_env = {AERO_ENABLED_ENV: "1"}
     if args.no_deskew_first:
         aero_env["SILVER_AERO_NO_DESKEW"] = "1"
-    if args.language_routing:
-        aero_env["SILVER_AERO_LANGUAGE_ROUTING"] = "1"
+    aero_env["SILVER_AERO_LANGUAGE_ROUTING"] = "1" if args.language_routing else "0"
     flags = resolve_flags(aero_env)
     if not flags.enabled:
         print("Cấu hình bench không hợp lệ: AERO phải enabled.")

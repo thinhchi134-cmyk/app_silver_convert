@@ -25,8 +25,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.aero.preprocessing import PreprocessingConfig  # noqa: E402
-from core.aero.recovery import (  # noqa: E402
+from core.aero.imaging.preprocessing import PreprocessingConfig  # noqa: E402
+from core.aero.quality.recovery import (  # noqa: E402
     BLANK_RANGE,
     BLUR_LIMIT,
     CLASS_BOUNDARY_CLIPPING,
@@ -48,7 +48,7 @@ from core.aero.recovery import (  # noqa: E402
     box_touches_border,
     classify_crop,
 )
-from core.aero.recovery_stage import collect_signals, recover  # noqa: E402
+from core.aero.quality.recovery_stage import collect_signals, recover  # noqa: E402
 
 SHA = "c" * 64
 

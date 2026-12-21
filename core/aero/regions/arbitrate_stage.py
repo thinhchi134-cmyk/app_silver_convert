@@ -7,12 +7,12 @@ import math
 
 from shapely.errors import GEOSException
 
-from core.aero.arbitration import (ArbitrationConfig, ArbitrationDecision, ArbitrationResult,
+from core.aero.regions.arbitration import (ArbitrationConfig, ArbitrationDecision, ArbitrationResult,
     ArbitrationExecutionReport, CandidateGroup, CandidatePairEvidence, candidate_from_dict)
-from core.aero.arbitration_geometry import (GeometryBudget, HardLimit, prepare_polygon,
+from core.aero.regions.arbitration_geometry import (GeometryBudget, HardLimit, prepare_polygon,
     spatial_pairs, polygon_measurements, classify_relation)
-from core.aero.detection import candidate_boundary, sha256_json
-from core.aero.residual import boundary_candidates, unprocessed_regions
+from core.aero.regions.detection import candidate_boundary, sha256_json
+from core.aero.regions.residual import boundary_candidates, unprocessed_regions
 
 
 def rss():

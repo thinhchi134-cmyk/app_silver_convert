@@ -38,6 +38,9 @@ KHÁC: không arbitration/merge candidates (Phase 08); adapter inject từ calle
 không bị stage close (caller owns); pixel chỉ sống trong PreprocessingResult.
 """
 from __future__ import annotations
+import unicodedata
+import hashlib
+from collections import Counter
 
 import re
 import time
@@ -45,16 +48,16 @@ from collections import OrderedDict
 from dataclasses import replace
 from uuid import uuid4
 
-from core.aero.detection import sha256_json
-from core.aero.inference_cache import InferenceCache
-from core.aero.langdetect import detect_language
-from core.aero.rec_adapters import (
+from core.aero.regions.detection import sha256_json
+from core.aero.recognizers.inference_cache import InferenceCache
+from core.aero.recognizers.langdetect import detect_language
+from core.aero.recognizers.rec_adapters import (
     BaseRecAdapter,
     RecAdapterError,
     RecInput,
     create_recognizer,
 )
-from core.aero.recognition import (
+from core.aero.recognizers.recognition import (
     ALIGNMENT_METHOD,
     POLICY_ADAPTIVE,
     POLICY_BOUNDED_COMPARE,
@@ -68,7 +71,7 @@ from core.aero.recognition import (
     RegionSummary,
     rec_cache_key,
 )
-from core.aero.textutil import fold, skeleton_distance
+from core.aero.recognizers.textutil import fold, skeleton_distance
 from core.aero.types import AeroEvent, EventLevel, ProcessingState
 
 STAGE = "recognition"
@@ -76,6 +79,81 @@ STAGE = "recognition"
 
 def _ev(level: EventLevel, code: str, message: str, detail: dict | None = None) -> AeroEvent:
     return AeroEvent(STAGE, level, code, message, detail)
+
+
+def _letter_consensus(candidates):
+    """Choose only a raw reading. Compare punctuation-free edges for support."""
+    if len(candidates) < 3 or len({c.engine for c in candidates}) < 2:
+        return None
+    texts = [unicodedata.normalize("NFC", c.text.strip()) for c in candidates]
+    if len(set(texts)) != len(texts):
+        return None
+
+    def letters(text):
+        return text and all(ch.isalpha() or ch.isspace() for ch in text)
+
+    def marks(text):
+        return sum(bool(unicodedata.combining(ch)) or ch in "??"
+                   for ch in unicodedata.normalize("NFD", text))
+
+    def supports(short, full):
+        short = short.strip(" .,'-|?")
+        if not letters(short):
+            return False
+        source, target = fold(short).split(), fold(full).split()
+        if len(source) != len(target):
+            return False
+        for src, dst in zip(source, target):
+            stream = iter(dst)
+            if len(dst) - len(src) > 1 or not all(ch in stream for ch in src):
+                return False
+        return True
+
+    first = texts[0]
+    if not letters(first):
+        return None
+    for candidate, text in zip(candidates[1:], texts[1:]):
+        if (letters(text) and marks(text) >= marks(first)
+                and len(fold(text)) > len(fold(first))
+                and all(supports(other, text) for other in texts)):
+            return candidate.rec_id
+    return None
+
+
+def _tone_base(text):
+    # Keep vowel shape (ô vs o, ư vs u); only compare tone changes.
+    return "".join(c for c in unicodedata.normalize("NFD", text)
+                   if c not in "\u0300\u0301\u0303\u0309\u0323")
+
+
+def _word_views(image, text, first):
+    """Isolate ambiguous words only when whitespace agrees with both decoders."""
+    import cv2
+    import numpy as np
+    words, previous = text.split(), first.split()
+    if (image is None or len(words) != len(previous) or not 2 <= len(words) <= 10
+            or not all(w.isalpha() for w in words) or " ".join(words) != text):
+        return
+    height, width = image.shape[:2]
+    if not 16 <= height <= 48 or not 3*height <= width <= 1600:
+        return
+    ink = image.mean(axis=2) < 120
+    ink[ink.mean(axis=1) > .8] = False
+    columns = np.flatnonzero(ink.any(axis=0))
+    runs = np.split(columns, np.flatnonzero(np.diff(columns) >= max(4, round(height*.16))) + 1)
+    if len(runs) != len(words):
+        return
+    for i, (word, before, run) in enumerate(zip(words, previous, runs)):
+        if word == before or len(word) < 3 or fold(word) != fold(before):
+            continue
+        views = []
+        for fraction in (.065, .13):
+            pad = max(1, round(height*fraction))
+            crop = image[:, max(0, run[0]-pad):min(width, run[-1]+1+pad)]
+            big = cv2.resize(crop, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+            views.append(cv2.dilate(big, np.ones((3, 3), np.uint8)))
+        if not np.array_equal(*views):
+            yield i, views
 
 
 def _digits(text: str) -> tuple:
@@ -145,7 +223,7 @@ def summarize_region(region_key: str, region_candidates: list, region_failed: li
     - agreement_group: greedy clustering theo representative (member đầu) với
       skeleton_distance ≤ agreement_threshold (mặc định 0.0 = cùng skeleton
       tuyệt đối); group ≥2 member mới mang id, singleton = None.
-    - consensus: min theo (-kích thước group, vị trí rung đã xếp hạng
+    - consensus: min theo (-kích thước group, -số chuỗi giống hệt, vị trí rung đã xếp hạng
       (engine.order, variant original-first, rung index)) — raw confidence
       KHÔNG tham gia.
 
@@ -197,10 +275,14 @@ def summarize_region(region_key: str, region_candidates: list, region_failed: li
                                                 for i in idxs)
                         for gi, idxs in members.items() if gi in gid_by_index}
     # ranking neutral: vị trí đã là thứ tự rung (engine.order, variant order, rung)
+    # Prefer literal agreement within a folded group, including diacritics.
+    literal = [unicodedata.normalize("NFC", c.text.strip()) for c in region_candidates]
+    support = Counter(literal)
+
     def rank_key(i):
         c = region_candidates[i]
         engine = next(e for e in engines if e.name == c.engine)
-        return (-len(members[group_of[i]]), engine.order, i)
+        return (-len(members[group_of[i]]), -support[literal[i]], engine.order, i)
     consensus_id = candidates_out[min(range(n), key=rank_key)].rec_id if n else None
     has_text = any(c.text.strip() for c in region_candidates)
     if has_text:
@@ -368,6 +450,15 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
                              if v.operation in ("deskew", "rectify")), None)
                 if rect is not None:
                     usable = [rect] + [v for v in usable if v is not rect]
+        if usable[0].operation == "original" \
+                and options.upscale_first_height_px is not None:
+            q0 = usable[0].quality
+            if q0 is not None and q0.scale_px < options.upscale_first_height_px:
+                up = next((v for v in usable[1:]
+                           if v.operation in ("upscale", "context",
+                                              "context_thin", "context_light")), None)
+                if up is not None:
+                    usable = [up] + [v for v in usable if v is not up]
         first = usable[0]
         if options.policy == POLICY_PRIMARY_ONLY:
             return [(primary, first)]
@@ -417,6 +508,7 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
                 engine = _Engine(name, adapter, 900 + len(route_engines))
                 engine.init()
             except RecAdapterError as exc:
+                engine = None
                 events.append(_ev(
                     EventLevel.ERROR,
                     f"route_engine_init_failed:{name}:{exc.code}",
@@ -424,12 +516,15 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
         route_engines[name] = engine
         return engine
 
-    def route_run(engine, variant, region_key: str):
+    def route_run(engine, variant, region_key: str, word_image=None):
         """Một rung routing trên variant — cùng ngữ nghĩa cache/budget/empty như
         ladder (cache hit không tốn call; budget hard kiểm tra trước launch;
         text rỗng = không bằng chứng ⇒ None). Trả về (raw|None, status)."""
         nonlocal engine_calls, infer_seconds
-        key = rec_cache_key(image_sha, frame_id, _content_identity(variant),
+        identity = _content_identity(variant)
+        if word_image is not None:
+            identity = f"word:{word_image.shape}:{hashlib.sha256(word_image).hexdigest()}"
+        key = rec_cache_key(image_sha, frame_id, identity,
                             engine.engine_key, engine.config_hash, engine.device)
         raw = cache.get(key)
         if raw is None:
@@ -440,8 +535,8 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
             try:
                 engine_calls += 1
                 res = engine.adapter.recognize(
-                    RecInput(key=variant.variant_id,
-                             array=buffers[variant.variant_id]))
+                    RecInput(key=variant.variant_id if word_image is None else identity,
+                             array=buffers[variant.variant_id] if word_image is None else word_image))
                 raw = RawRecText(text=res.text, confidence=res.confidence,
                                  input_size=res.input_size, seconds=res.seconds,
                                  warnings=res.warnings)
@@ -578,6 +673,14 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
                 language_hint=options.language_hint, from_cache=from_cache,
                 seconds=raw.seconds, warnings=raw.warnings))
             if options.policy == POLICY_ADAPTIVE and acceptable(raw):
+                if options.corroborate_letters and engine is primary:
+                    first_text = region_candidates[0].text.strip()
+                    if (sum(ch.isalpha() for ch in first_text) >= 3
+                            and not any(ch.isdigit() for ch in first_text)):
+                        votes = Counter(unicodedata.normalize("NFC", c.text.strip())
+                                        for c in region_candidates)
+                        if max(votes.values()) < 2:
+                            continue
                 break   # rung chấp nhận được — không chạy engine bổ sung
         if stop_global and not stop_before and not region_candidates:
             # budget cắt TRƯỚC khi region này có bằng chứng nào — không tính
@@ -588,6 +691,16 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
         summary, grouped = summarize_region(region_key, region_candidates, region_failed,
                                             engines, options.agreement_threshold,
                                             tuple(region_empty))
+        if options.corroborate_letters:
+            supported = _letter_consensus(grouped)
+            choice = supported or summary.consensus_id
+            # A new consensus must not silently remove a previously publishable row.
+            eligible = [c.rec_id for c in grouped if c.confidence_raw is None
+                        or c.confidence_raw >= options.output_minimum]
+            if eligible and choice not in eligible:
+                choice = eligible[0] if eligible[0] == grouped[0].rec_id else summary.consensus_id
+            if choice != summary.consensus_id:
+                summary = replace(summary, consensus_id=choice)
         # --- language routing: probe bằng text CÓ dấu; "vie" => text của probe,
         # còn lại => text của non-vi engine. Consensus cũ KHÔNG bị xoá: vẫn nằm
         # trong candidates, và RegionSummary.routed_from cho controller đưa text
@@ -604,7 +717,54 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
                 var = next((v for v in region_variants
                             if v.variant_id == cons.variant_ref), region_variants[0])
                 praw, pr_status = route_run(probe, var, region_key)
+                if (options.corroborate_letters and per_region_cap is None and not _digits(cons.text)
+                        and (praw is None or praw.confidence is None
+                             or praw.confidence < options.output_minimum)):
+                    reads = []
+                    for extra in region_variants:
+                        if (extra.operation not in ("context", "context_thin", "context_light")
+                                or extra.variant_id not in buffers):
+                            continue
+                        reread, status = route_run(probe, extra, region_key)
+                        if status == "budget_exhausted":
+                            break
+                        if reread and not _digits(reread.text) and detect_language(reread.text) == "vie":
+                            reads.append((reread, extra))
+                    if reads:
+                        votes = Counter(fold(r.text) for r, _ in reads)
+                        if praw:
+                            votes[fold(praw.text)] += 1
+                        best, variant = max(reads, key=lambda item: (
+                            votes[fold(item[0].text)], item[0].confidence or 0))
+                        agrees = votes[fold(best.text)] >= 2
+                        initial_score = (praw.confidence or 0) if praw else 0
+                        if agrees and (best.confidence or 0) > initial_score:
+                            praw, var, pr_status = best, variant, "ok"
+                            events.append(_ev(EventLevel.INFO, "context_reread_selected",
+                                              "Corroborated small text from padded crop.",
+                                              {"region": region_key, "operation": var.operation}))
                 lang = detect_language(praw.text) if praw is not None else None
+                if (lang == "vie" and options.corroborate_letters and per_region_cap is None
+                        and probe.name == "vietocr_rec" and not _digits(cons.text)
+                        and (praw.confidence or 0) >= options.output_minimum):
+                    original = next((buffers.get(v.variant_id) for v in region_variants
+                                     if v.operation == "original"), None)
+                    words = praw.text.split()
+                    for index, views in _word_views(original, praw.text, cons.text):
+                        checks = [route_run(probe, var, region_key, view)[0] for view in views]
+                        if not all(c and (c.confidence or 0) >= .7 for c in checks):
+                            continue
+                        reading = checks[0].text.strip()
+                        if (reading == checks[1].text.strip() and reading != words[index]
+                                and _tone_base(reading) == _tone_base(words[index])
+                                and reading != _tone_base(reading)):
+                            words[index] = reading
+                            events.append(_ev(EventLevel.INFO, "word_tone_reread",
+                                              "Two isolated crops agree on tone.",
+                                              {"region": region_key, "word": index}))
+                    if " ".join(words) != praw.text and " ".join(praw.text.split()) == praw.text:
+                        praw = replace(praw, text=" ".join(words),
+                                       warnings=tuple(praw.warnings) + ("word_tone_reread",))
                 r_engine, r_raw, route_status = probe, praw, pr_status
                 if lang != "vie":
                     nonvi = route_engine(options.routing_nonvi_engine)
@@ -618,6 +778,13 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
                             r_engine, r_raw = nonvi, r_raw2
                         elif r_raw is None:
                             r_engine = None
+                if r_raw is not None and options.corroborate_letters and (
+                        _digits(r_raw.text) != _digits(cons.text)
+                        or (r_raw.confidence is not None and r_raw.confidence < options.output_minimum
+                            and (cons.confidence_raw is None or cons.confidence_raw >= options.output_minimum))):
+                    route_status = ("digit_mismatch" if _digits(r_raw.text) != _digits(cons.text)
+                                    else "below_output_minimum")
+                    r_raw = None
                 if r_raw is not None:
                     rid = sha256_json({
                         "image": image_sha, "frame": frame_id, "region": region_key,
@@ -634,7 +801,8 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
                         warnings=r_raw.warnings)
                     grouped = list(grouped) + [routed]
                     reasons = ("language_routing",)
-                    if _digits(r_raw.text) != _digits(cons.text):
+                    digit_mismatch = _digits(r_raw.text) != _digits(cons.text)
+                    if digit_mismatch:
                         reasons += ("digit_mismatch_routed_firstpass",)
                         events.append(_ev(
                             EventLevel.WARNING, "language_routing_digit_mismatch",
@@ -657,17 +825,25 @@ def recognize_regions(preprocess_result, options: RecognitionOptions | None = No
                             "quyết định trạng thái cuối.",
                             {"region": region_key, "routed": r_raw.text,
                              "first_pass": cons.text}))
-                    summary = replace(summary, consensus_id=rid,
-                                      routed_from=tuple([str(summary.consensus_id)]),
-                                      reasons=summary.reasons + reasons)
-                    events.append(_ev(
-                        EventLevel.INFO, "language_routed",
-                        f"region '{region_key}': lang={lang or 'None'} → engine "
-                        f"'{r_engine.name}' thành consensus; first-pass "
-                        f"'{cons.engine}' giữ trong candidates + alternatives.",
-                        {"region": region_key, "lang": lang,
-                         "engine": r_engine.name,
-                         "first_pass_rec_id": cons.rec_id}))
+                    if digit_mismatch:
+                        # C41 digit-safe: chữ số là vùng không mơ hồ của ảnh
+                        # scan/CAD; probe sai số ⇒ first-pass đáng tin hơn.
+                        # Giữ consensus first-pass — routed chỉ còn candidate
+                        # + cờ guard, KHÔNG phát hành text probe.
+                        summary = replace(summary,
+                                           reasons=summary.reasons + reasons)
+                    else:
+                        summary = replace(summary, consensus_id=rid,
+                                          routed_from=tuple([str(summary.consensus_id)]),
+                                          reasons=summary.reasons + reasons)
+                        events.append(_ev(
+                            EventLevel.INFO, "language_routed",
+                            f"region '{region_key}': lang={lang or 'None'} → engine "
+                            f"'{r_engine.name}' thành consensus; first-pass "
+                            f"'{cons.engine}' giữ trong candidates + alternatives.",
+                            {"region": region_key, "lang": lang,
+                             "engine": r_engine.name,
+                             "first_pass_rec_id": cons.rec_id}))
                 elif route_status not in ("budget_exhausted",):
                     events.append(_ev(
                         EventLevel.WARNING, "language_routing_skipped",

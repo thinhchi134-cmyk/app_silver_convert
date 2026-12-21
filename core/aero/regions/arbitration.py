@@ -7,7 +7,7 @@ import json
 import math
 from typing import Protocol
 
-from core.aero.detection import DetectionCandidate, sha256_json
+from core.aero.regions.detection import DetectionCandidate, sha256_json
 
 ARBITRATION_VERSION = 'aero-arbitration-04'
 THRESHOLD_SOURCE = 'synthetic-policy-v1; uncalibrated; no GT accuracy claim'

@@ -17,16 +17,16 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from core.aero.detection import (
+from core.aero.regions.detection import (
     RAW_ACCESS_ENGINE_FILTERED,
     DetectionBudget,
     DetectorConfig,
 )
-from core.aero.detectors import DetectorInitError, DetectorInput
-from core.aero.inference_cache import InferenceCache
+from core.aero.regions.detectors import DetectorInitError, DetectorInput
+from core.aero.recognizers.inference_cache import InferenceCache
 
 try:
-    from core.aero.det_paddle_ppocr import PaddlePPDetAdapter, SCORE_SEMANTICS, _cache_root
+    from core.aero.regions.det_paddle_ppocr import PaddlePPDetAdapter, SCORE_SEMANTICS, _cache_root
     _PADDLE_OK = True
     _IMPORT_ERR = None
 except Exception as exc:  # noqa: BLE001
@@ -118,7 +118,7 @@ class PaddleStageRealTests(unittest.TestCase):
         self.adapter.close()
 
     def test_stage_real_success(self):
-        from core.aero.detect_stage import run_detection
+        from core.aero.regions.detect_stage import run_detection
         from core.aero.types import AeroConfig
 
         config = AeroConfig(tile_size=480, tile_overlap=96, context_enabled=False)
@@ -142,7 +142,7 @@ class PaddleStageRealTests(unittest.TestCase):
         json.loads(res.to_json())
 
     def test_stage_real_budget_partial(self):
-        from core.aero.detect_stage import run_detection
+        from core.aero.regions.detect_stage import run_detection
         from core.aero.types import AeroConfig
 
         config = AeroConfig(tile_size=480, tile_overlap=96, context_enabled=False)

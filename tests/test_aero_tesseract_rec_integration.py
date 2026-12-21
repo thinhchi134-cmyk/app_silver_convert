@@ -10,8 +10,8 @@ import unittest
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from core.aero.rec_adapters import RecInput
-from core.aero.rec_tesseract import TesseractRecAdapter, TesseractRecConfig, find_tesseract
+from core.aero.recognizers.rec_adapters import RecInput
+from core.aero.recognizers.rec_tesseract import TesseractRecAdapter, TesseractRecConfig, find_tesseract
 
 
 def _line_image(text="ACONS 2026", w=480, h=64):

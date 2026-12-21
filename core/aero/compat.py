@@ -19,7 +19,7 @@ Hợp đồng giữ nguyên (AUDIT §7, MASTER_SPEC Phase 11 §6 B1–B9):
 - B9 bundled runtime (`SILVER_BUNDLED_RUNTIME=1`) ⇒ KHÔNG BAO GIỜ V2.
 
 Flag matrix (MASTER_SPEC §8, precedence: bundled > kill-switch > stage > default):
-`SILVER_AERO_ENABLED` (tổng, mặc định false), `SILVER_AERO_LANGUAGE_ROUTING`,
+`SILVER_AERO_ENABLED` (tổng, mặc định false), `SILVER_AERO_LANGUAGE_ROUTING` (mặc định bật cùng AERO),
 `SILVER_AERO_NO_DESKEW`. Kill-switch = đặt enabled=false, không cần rollback code.
 
 Privacy: `run_ocr` mặc định `persist_content=False` (Amendment 7) — adapter
@@ -35,7 +35,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from core.aero.controller import run_ocr
-from core.aero.recognition import RecognitionOptions
+from core.aero.recognizers.recognition import RecognitionOptions
 
 AERO_ENABLED_ENV = "SILVER_AERO_ENABLED"
 BUNDLED_ENV = "SILVER_BUNDLED_RUNTIME"
@@ -64,7 +64,7 @@ def resolve_flags(env=None) -> AeroFlagResolution:
     env = os.environ if env is None else env
     bundled = env.get(BUNDLED_ENV) == "1"
     enabled = env.get(AERO_ENABLED_ENV) == "1"
-    routing = env.get(ROUTING_ENV) == "1"
+    routing = enabled and not bundled and env.get(ROUTING_ENV, "1") == "1"
     deskew_first = env.get(NO_DESKEW_ENV) != "1"
     if bundled:
         enabled, reason = False, "bundled_runtime_tesseract_only(B9)"
@@ -81,6 +81,7 @@ def resolve_recognition_options(flags: AeroFlagResolution) -> RecognitionOptions
     tesseract fallback; routing/deskew-first theo stage flags."""
     return RecognitionOptions(
         policy="adaptive",
+        corroborate_letters=True,
         primary_engine="paddle_rec",
         fallback_engines=("tesseract_rec",),
         language_routing=flags.routing,
@@ -88,9 +89,84 @@ def resolve_recognition_options(flags: AeroFlagResolution) -> RecognitionOptions
     )
 
 
+DEFAULT_VIETOCR_WEIGHTS = Path(__file__).resolve().parents[2] / "data/models/vgg_seq2seq.pth"
+
+
+def _routing_adapters():
+    """Use local weights only. Explicit operator configuration takes precedence."""
+    from core.aero.recognizers.rec_adapters import create_recognizer
+    adapters = {"tesseract_rec": create_recognizer("tesseract_rec")}
+    try:
+        from tools.aero_rec_vietocr import VietOcrRecConfig, WEIGHTS_ENV
+    except ImportError as exc:
+        import warnings
+        warnings.warn(f"AERO không nạp được VietOCR: {exc}", RuntimeWarning)
+        return adapters
+    weights = os.environ.get(WEIGHTS_ENV) or str(DEFAULT_VIETOCR_WEIGHTS)
+    adapters["vietocr_rec"] = create_recognizer("vietocr_rec", VietOcrRecConfig(weights=weights))
+    return adapters
+
+
 def _default_runner(path: str, *, recognition_options: RecognitionOptions):
-    """run_ocr với default config — persist_content=False (Amendment 7)."""
-    return run_ocr(path, recognition_options=recognition_options)
+    """run_ocr với default config — persist_content=False (Amendment 7).
+    language_routing bật ⇒ inject adapter probe (routing không im lặng tắt);
+    routing tắt ⇒ giữ nguyên chữ ký call cũ."""
+    from core.aero.imaging.preprocessing import PreprocessingConfig
+    kwargs = {}
+    if getattr(recognition_options, "corroborate_letters", False):
+        kwargs["preprocessing_config"] = PreprocessingConfig(
+            small_height=40, target_height=144, max_variants=5,
+            small_text_context=recognition_options.language_routing)
+    if getattr(recognition_options, "language_routing", False):
+        adapters = _routing_adapters()
+        if adapters:
+            return run_ocr(path, recognition_options=recognition_options,
+                            adapters=adapters, **kwargs)
+    return run_ocr(path, recognition_options=recognition_options, **kwargs)
+
+
+_LLM_FIXER = None
+_LLM_FIXER_BROKEN = False
+
+
+def _llm_fixer():
+    """DiacriticFixer (core/ai/ocr_diacritic) dùng chung trong tiến trình —
+    C42: cùng cổng env với legacy reader (core/readers/image_reader.py):
+    SILVER_OCR_LLM_DIACRITIC=1 mới bật; Ollama tắt/thiếu model thì bỏ cho cả
+    tiến trình, giữ nguyên chữ OCR. KHÔNG có lexicon/dictionary ở đây — các
+    cổng veto skeleton/chữ số (check_diacritic/check_fill) quyết định vá."""
+    global _LLM_FIXER, _LLM_FIXER_BROKEN
+    if os.environ.get("SILVER_OCR_LLM_DIACRITIC") != "1" or _LLM_FIXER_BROKEN:
+        return None
+    if _LLM_FIXER is None:
+        try:
+            from pathlib import Path
+            from core.ai.ocr_diacritic import DiacriticFixer
+            audit = os.environ.get("SILVER_OCR_LLM_AUDIT")
+            _LLM_FIXER = DiacriticFixer(
+                os.environ.get("SILVER_OCR_LLM_MODEL") or "qwen3.5:4b",
+                audit_path=Path(audit) if audit else None,
+                limit=int(os.environ.get("SILVER_OCR_LLM_LIMIT") or 0))
+        except Exception:
+            _LLM_FIXER_BROKEN = True
+            return None
+    return _LLM_FIXER
+
+
+def _apply_llm_fix(rows, path):
+    """Áp lớp correction LLM (gán dấu + tìm chữ khuyết) lên rows V2.
+    Cổng tắt / thiếu Ollama / lỗi bất kỳ ⇒ trả rows nguyên bản — correction
+    không bao giờ làm sập hay mất chữ OCR gốc (llm_before giữ trong provenance
+    khi vá thành công)."""
+    fixer = _llm_fixer()
+    if fixer is None or not rows:
+        return rows
+    try:
+        from core.ai.ocr_diacritic import fix_image
+        fixed, _stats = fix_image(fixer, path, rows)
+        return fixed or rows
+    except Exception:
+        return rows
 
 
 class RowMapper:
@@ -170,7 +246,9 @@ class LegacyCompatAdapter:
         self._runner = runner or _default_runner
         self._accents_fn = accents_fn
         self.flags = flags or resolve_flags(env)
-        self.recognition_options = resolve_recognition_options(self.flags)
+        from dataclasses import replace
+        self.recognition_options = replace(resolve_recognition_options(self.flags),
+                                           output_minimum=self._minimum)
         self.events: list = []
         self._runs = 0
         self._fallbacks = 0
@@ -212,7 +290,7 @@ class LegacyCompatAdapter:
                             "image": os.path.basename(str(source)),
                             "state": str(getattr(result, "state", "")),
                             "rows": len(rows), "dropped_by_minimum": dropped})
-        return rows
+        return _apply_llm_fix(rows, str(source))
 
     def pdf_page(self, page):
         return self._pdf(page, retry=False)
@@ -220,8 +298,15 @@ class LegacyCompatAdapter:
     def pdf_image_retry(self, page):
         return self._pdf(page, retry=True)
 
-    def _pdf(self, page, *, retry):
-        legacy_read = self._legacy.pdf_image_retry if retry else self._legacy.pdf_page
+    def pdf_region(self, page, clip):
+        """Read only this visible rectangle, in rotated PDF page coordinates."""
+        if not self.flags.enabled:
+            return []
+        return self._pdf(page, retry=False, clip=clip)
+
+    def _pdf(self, page, *, retry, clip=None):
+        def legacy_read(page):
+            return (self._legacy.pdf_image_retry if retry else self._legacy.pdf_page)(page)
         if not self.flags.enabled:
             return legacy_read(page)
         self._runs += 1
@@ -229,16 +314,20 @@ class LegacyCompatAdapter:
         try:
             import pymupdf
 
-            width, height = page.rect.width, page.rect.height
+            bounds = page.rect if clip is None else page.rect & clip
+            if bounds.is_empty:
+                return []
+            width, height = bounds.width, bounds.height
             # Bound full-page allocation, including unusually large CAD sheets.
             scale = (min(2.0, 2600 / max(width, height)) if retry else
                      min(3.0, 6000 / max(width, height),
                          math.sqrt(20_000_000 / (width * height))))
             pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale),
-                                    colorspace=pymupdf.csRGB, alpha=False)
+                                    colorspace=pymupdf.csRGB, alpha=False, clip=clip)
             with TemporaryDirectory(prefix="silver-aero-pdf-") as directory:
                 path = Path(directory) / "page.png"
                 pixmap.save(str(path))
+                render_path = str(path)
                 result = self._runner(str(path), recognition_options=self.recognition_options)
             rows, dropped = RowMapper.map(
                 result, minimum=self._minimum, no_marks=self.no_marks,
@@ -255,13 +344,16 @@ class LegacyCompatAdapter:
                     bbox=tuple((v + (pixmap.x if i % 2 == 0 else pixmap.y)) * 3 / scale
                                for i, v in enumerate(bbox)),
                     coordinate_space="pdf_pixels_216dpi", pdf_render_scale=scale)
-            if not rows:
+            if not rows and clip is None:
                 raise ValueError("No AERO PDF text passed the confidence filter")
             self.events.append({"kind": "aero_run", "page_number": page_number,
                                 "retry": retry, "rows": len(rows),
                                 "dropped_by_minimum": dropped})
-            return rows
+            return _apply_llm_fix(rows, render_path)
         except Exception as error:
+            if clip is not None:
+                # A full-page fallback here would duplicate the native layer.
+                raise
             self._fallbacks += 1
             self.events.append({"kind": "aero_fallback", "page_number": page_number,
                                 "retry": retry, "error": f"{type(error).__name__}: {error}"})

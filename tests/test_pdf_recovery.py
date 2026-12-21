@@ -5,6 +5,35 @@ from core.readers.pdf_reader import _ocr_candidate, _merge_native
 
 
 class PdfRecovery(unittest.TestCase):
+    def test_hybrid_keeps_native_and_other_images_after_failure(self):
+        import pymupdf
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from core.readers.pdf_reader import read
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "two.pdf"
+            with pymupdf.open() as doc:
+                page = doc.new_page()
+                page.insert_text((40, 40), "Header")
+                pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 100, 100), False)
+                pix.clear_with(255)
+                for y in (100, 300):
+                    page.insert_image((50, y, 150, y+100), pixmap=pix)
+                doc.new_page().insert_text((40, 40), "Text only")
+                doc.save(path)
+            engine = Mock()
+            engine.pdf_region.side_effect = [RuntimeError("failed crop"), [
+                {"content": "A1", "page_number": 1, "provenance": {"bbox": (155, 910, 185, 935)}}]]
+            rows, _, detail, status, _ = read(path, ".pdf", engine)
+            self.assertEqual([r["content"].strip() for r in rows], ["Header", "A1", "Text only"])
+            self.assertEqual(engine.pdf_region.call_count, 2)
+            engine.pdf_page.assert_not_called()
+            self.assertIn("failed crop", detail)
+            self.assertEqual(status, "PARTIAL")
+            native = read(path, ".pdf", None)
+            self.assertEqual(len(native[0]), 2)
+            self.assertEqual(native[3], "SUCCESS")
+
     def test_image_retry_and_date(self):
         engine = Mock()
         engine.pdf_page.return_value = []

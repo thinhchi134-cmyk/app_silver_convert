@@ -18,21 +18,21 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from core.aero.detection import (
+from core.aero.regions.detection import (
     STATUS_ACCEPTED,
     DetectionBudget,
     DetectorCapabilities,
     DetectorConfig,
     DetectorIdentity,
 )
-from core.aero.detectors import (
+from core.aero.regions.detectors import (
     BaseDetectorAdapter,
     DetectorInferenceError,
     DetectorInput,
     DetectorRawResult,
 )
-from core.aero.detect_stage import run_detection
-from core.aero.inference_cache import InferenceCache
+from core.aero.regions.detect_stage import run_detection
+from core.aero.recognizers.inference_cache import InferenceCache
 from core.aero.types import AeroConfig
 
 QUAD = ((5.0, 5.0), (40.0, 5.0), (40.0, 25.0), (5.0, 25.0))

@@ -32,7 +32,7 @@ import json
 import math
 from dataclasses import dataclass
 
-from core.aero.transforms import TransformChain
+from core.aero.imaging.transforms import TransformChain
 
 DETECTION_VERSION = "aero-detection-03.1"
 

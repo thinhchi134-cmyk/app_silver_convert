@@ -121,7 +121,7 @@ def apply_global_budgets(recognition_budget=None, recovery_options=None,
     # định để ép budget (không thì stage dùng default KHÔNG bị cap — lỗ hổng)
     if rec_opts is None and (budgets.max_recovery_attempts is not None
                              or budgets.max_inference_calls is not None):
-        from core.aero.recovery import RecoveryOptions  # lazy, cùng package
+        from core.aero.quality.recovery import RecoveryOptions  # lazy, cùng package
         rec_opts = RecoveryOptions()
         notes.append("recovery_options=None → tạo mặc định để áp global budget")
 
@@ -133,7 +133,7 @@ def apply_global_budgets(recognition_budget=None, recovery_options=None,
             # recognition unlimited (hoặc không có budget object) ⇒ trần global
             # HARD áp cho recognition; recovery inference = 0
             if rec_budget is None:
-                from core.aero.recognition import RecognitionBudget  # lazy, cùng package
+                from core.aero.recognizers.recognition import RecognitionBudget  # lazy, cùng package
                 rec_budget = RecognitionBudget(max_inference_calls=cap)
                 notes.append(f"recognition_budget=None → tạo mới với "
                              f"max_inference_calls={cap} (global hard cap)")

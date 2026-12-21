@@ -41,7 +41,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.aero.recognition import REC_POLICIES, RecognitionOptions  # noqa: E402
+from core.aero.recognizers.recognition import REC_POLICIES, RecognitionOptions  # noqa: E402
 from core.aero.types import sha256_file  # noqa: E402
 
 DEFAULT_OUT_DIR = Path("data/benchmarks/phase07-sanity20")
@@ -77,7 +77,7 @@ def _load_options(args) -> RecognitionOptions:
 def _build_adapters(names, device):
     """Tạo adapter inject cho các engine được yêu cầu. 'vietocr_rec' yêu cầu
     plug-in ngoài core/aero (isolation) — import tools.aero_rec_vietocr."""
-    from core.aero.rec_adapters import create_recognizer
+    from core.aero.recognizers.rec_adapters import create_recognizer
     adapters = {}
     for name in names:
         if name == "vietocr_rec":
@@ -85,7 +85,7 @@ def _build_adapters(names, device):
             adapters.setdefault(name, VietOcrRecAdapter())
             continue
         if name == "paddle_rec":
-            from core.aero.rec_paddle import PaddleRecAdapter, PaddleRecConfig
+            from core.aero.recognizers.rec_paddle import PaddleRecAdapter, PaddleRecConfig
             adapters.setdefault(name, PaddleRecAdapter(PaddleRecConfig(device=device)))
             continue
         adapters.setdefault(name, create_recognizer(name))
@@ -101,7 +101,7 @@ def _close_adapters(adapters):
 
 
 def _budget(args):
-    from core.aero.recognition import RecognitionBudget
+    from core.aero.recognizers.recognition import RecognitionBudget
     return RecognitionBudget(max_regions=args.max_regions,
                              max_inference_calls=args.max_inference_calls)
 
@@ -128,8 +128,8 @@ def _cmd_recognize(args) -> int:
 
 
 def _cmd_recognize_replay(args) -> int:
-    from core.aero.preprocessing import PreprocessingConfig, preprocess
-    from core.aero.rec_stage import recognize_regions
+    from core.aero.imaging.preprocessing import PreprocessingConfig, preprocess
+    from core.aero.recognizers.rec_stage import recognize_regions
     options = _load_options(args)
     names = [options.primary_engine, *options.fallback_engines]
     adapters = _build_adapters(names, args.device)
@@ -154,9 +154,9 @@ def _cmd_recognize_replay(args) -> int:
 
 def _cmd_recognize_manifest(args) -> int:
     from core.aero.controller import detect_and_preprocess
-    from core.aero.inference_cache import InferenceCache
-    from core.aero.preprocessing import preprocess, PreprocessingConfig
-    from core.aero.rec_stage import recognize_regions
+    from core.aero.recognizers.inference_cache import InferenceCache
+    from core.aero.imaging.preprocessing import preprocess, PreprocessingConfig
+    from core.aero.recognizers.rec_stage import recognize_regions
 
     modes = tuple(m.strip() for m in args.modes.split(",")) if args.modes else MODES
     for m in modes:

@@ -9,9 +9,9 @@ import sys
 from PIL import Image, ImageDraw
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from core.aero.reconstruction import reconstruct, ReconstructionConfig
-from core.aero.arbitrate_stage import arbitrate
-from core.aero.detection import DetectionCandidate, candidate_boundary, polygon_bbox
+from core.aero.regions.reconstruction import reconstruct, ReconstructionConfig
+from core.aero.regions.arbitrate_stage import arbitrate
+from core.aero.regions.detection import DetectionCandidate, candidate_boundary, polygon_bbox
 from tools.aero_arbitrate import save
 
 

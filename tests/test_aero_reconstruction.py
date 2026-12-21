@@ -11,9 +11,9 @@ import unittest
 from shapely.affinity import rotate
 from shapely.geometry import Polygon
 from test_aero_arbitration import obs,rect
-from core.aero.arbitrate_stage import arbitrate
-from core.aero.detection import candidate_boundary
-from core.aero.reconstruction import reconstruct,ReconstructionConfig
+from core.aero.regions.arbitrate_stage import arbitrate
+from core.aero.regions.detection import candidate_boundary
+from core.aero.regions.reconstruction import reconstruct,ReconstructionConfig
 from tools.aero_reconstruct import fixture
 
 
@@ -83,7 +83,7 @@ class ReconstructionTests(unittest.TestCase):
 
     def test_boundary_alone(self):
         c=self.arb.originals[0]['candidate']
-        from core.aero.arbitration import candidate_from_dict
+        from core.aero.regions.arbitration import candidate_from_dict
         r=reconstruct(arbitrate([candidate_from_dict(c)]),path=self.path)
         self.assertEqual(outcomes(r,'boundary'),['accepted'])
         self.assertEqual(r.hypotheses[0].region.crop_envelope[2],82)
@@ -123,7 +123,7 @@ class ReconstructionTests(unittest.TestCase):
 
     def test_offline_isolated(self):
         cmd="""import sys,json
-from core.aero.reconstruction import reconstruct
+from core.aero.regions.reconstruction import reconstruct
 r=reconstruct(json.load(sys.stdin))
 assert 'paddle' not in sys.modules and 'paddleocr' not in sys.modules and 'core.ocr' not in sys.modules
 assert r.report.counts['inputs']==2"""

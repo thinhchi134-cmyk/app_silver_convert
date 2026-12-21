@@ -20,6 +20,7 @@ stage boundary, bảo vệ text đã verified và reading order hình học
 (UNCALIBRATED). Xem DECISION_LOG C36.
 """
 from __future__ import annotations
+import unicodedata
 
 import hashlib
 import time
@@ -28,8 +29,8 @@ from dataclasses import dataclass, replace
 from core.aero import AERO_VERSION
 from core.aero.budgets import BudgetLedger, GlobalBudgets, apply_global_budgets
 from core.aero.evidence import EvidenceStore, EvidenceRef
-from core.aero.geometry import CoordinateMapper
-from core.aero.loader import load_image
+from core.aero.imaging.geometry import CoordinateMapper
+from core.aero.imaging.loader import load_image
 from core.aero.stages import (
     compute_geometry,
     compute_global_quality,
@@ -190,7 +191,7 @@ def plan_from_outcome(outcome, config: AeroConfig | None = None) -> "PlanResult"
     trong contract). Quality CHỈ được ghi vào plan như context (chưa calibration
     → không routing). Ảnh chuẩn hóa chỉ sống in-process; không ghi pixel ra đĩa.
     """
-    from core.aero.resolution import PlannerInput, PlanResult, plan_resolution
+    from core.aero.imaging.resolution import PlannerInput, PlanResult, plan_resolution
 
     config = config or AeroConfig()
     t0 = time.perf_counter()
@@ -236,21 +237,21 @@ def plan_from_outcome(outcome, config: AeroConfig | None = None) -> "PlanResult"
 
 def detect_and_arbitrate(path, arbitration_config=None, **detection_options):
     """Explicit standalone AERO flow. Production routing remains disabled."""
-    from core.aero.detect_stage import run_detection
-    from core.aero.arbitrate_stage import after_detection
+    from core.aero.regions.detect_stage import run_detection
+    from core.aero.regions.arbitrate_stage import after_detection
     detection = run_detection(path, **detection_options)
     return detection, after_detection(detection, arbitration_config)
 
 
 def detect_and_reconstruct(path, reconstruction_config=None, **options):
-    from core.aero.reconstruction import reconstruct
+    from core.aero.regions.reconstruction import reconstruct
     _, arbitration = detect_and_arbitrate(path, **options)
     return reconstruct(arbitration, reconstruction_config, path)
 
 
 def detect_and_preprocess(path, preprocessing_config=None, **options):
     """Opt-in AERO flow only. Offline replay calls preprocess directly."""
-    from core.aero.preprocessing import preprocess
+    from core.aero.imaging.preprocessing import preprocess
     return preprocess(detect_and_reconstruct(path, **options), path, preprocessing_config)
 
 
@@ -259,7 +260,7 @@ def detect_and_recognize(path, preprocessing_config=None, recognition_options=No
     """Opt-in AERO flow tới recognition (Phase 07). Offline replay gọi
     recognize_regions trực tiếp từ PreprocessingResult. Production routing
     vẫn tắt (AERO_ENABLED mặc định False)."""
-    from core.aero.rec_stage import recognize_regions
+    from core.aero.recognizers.rec_stage import recognize_regions
     prepared = detect_and_preprocess(path, preprocessing_config, **options)
     return recognize_regions(prepared, recognition_options, recognition_budget,
                              cache=cache, adapters=adapters)
@@ -273,8 +274,8 @@ def detect_and_verify(path, preprocessing_config=None, recognition_options=None,
     evidence duy nhất cho trạng thái `verified`. Offline replay gọi
     verify_regions trực tiếp từ RecognitionResult (không pixel → không
     verified). Production routing vẫn tắt (AERO_ENABLED mặc định False)."""
-    from core.aero.rec_stage import recognize_regions
-    from core.aero.verify_stage import verify_regions
+    from core.aero.recognizers.rec_stage import recognize_regions
+    from core.aero.quality.verify_stage import verify_regions
     prepared = detect_and_preprocess(path, preprocessing_config, **options)
     recognized = recognize_regions(prepared, recognition_options, recognition_budget,
                                    cache=cache, adapters=adapters)
@@ -296,9 +297,9 @@ def detect_and_recover(path, preprocessing_config=None, recognition_options=None
     chưa có evidence độc lập). Offline replay gọi `recover` trực tiếp từ
     payload JSON (không pixel → không verified). Production routing vẫn tắt
     (AERO_ENABLED mặc định False). KHÔNG LLM, KHÔNG inpainting."""
-    from core.aero.rec_stage import recognize_regions
-    from core.aero.verify_stage import verify_regions
-    from core.aero.recovery_stage import recover
+    from core.aero.recognizers.rec_stage import recognize_regions
+    from core.aero.quality.verify_stage import verify_regions
+    from core.aero.quality.recovery_stage import recover
     prepared = detect_and_preprocess(path, preprocessing_config, **options)
     recognized = recognize_regions(prepared, recognition_options, recognition_budget,
                                    cache=cache, adapters=adapters)
@@ -691,7 +692,7 @@ def run_ocr(path, config: AeroConfig | None = None, *,
                 })
                 seq += 1
         # --- final verification pass (spec §5): presence + garbage ------------
-        from core.aero.verify_gates import garbage_flags
+        from core.aero.quality.verify_gates import garbage_flags
         for r in rows:
             text = r["text"]
             if not text.strip():
@@ -719,14 +720,7 @@ def run_ocr(path, config: AeroConfig | None = None, *,
             rows.sort(key=lambda r: (order_index.get(r["_layout_key"],
                                                       len(order_index)),
                                      r["_seq"]))
-        out = []
-        for i, r in enumerate(rows):
-            r.pop("_seq", None)
-            r.pop("_layout_key", None)
-            r["order"] = i
-            r["row_id"] = f"row-{i:03d}"
-            out.append(r)
-        return out
+        return _finalize_rows(rows)
 
     def build_result(state_value, rows_out, notes=()):
         image_sha, frame_id = _identity()
@@ -767,7 +761,7 @@ def run_ocr(path, config: AeroConfig | None = None, *,
             "transitions": [dict(t) for t in transitions],
         }
         # --- evidence pack B.4 (metadata-only mặc định — Amendment 7) --------
-        from core.aero.detection import sha256_json
+        from core.aero.regions.detection import sha256_json
         rows_meta = _rows_meta(rows_out)
         transitions_projection = [
             {k: v for k, v in t.items() if k != "latency_ms"} for t in transitions]
@@ -903,7 +897,7 @@ def run_ocr(path, config: AeroConfig | None = None, *,
                                  recognition_budget, cache=cache,
                                  adapters=adapters))
     else:
-        from core.aero.rec_stage import recognize_regions
+        from core.aero.recognizers.rec_stage import recognize_regions
         recognized, rseconds, rexc = run_stage(
             "recognition",
             lambda: recognize_regions(prepared, recognition_options,
@@ -961,7 +955,7 @@ def run_ocr(path, config: AeroConfig | None = None, *,
                     lambda: verify_fn(recognized, verify_options,
                                       buffers=buffers, adapters=adapters))
             else:
-                from core.aero.verify_stage import verify_regions
+                from core.aero.quality.verify_stage import verify_regions
                 verified, vseconds, vexc = run_stage(
                     "verification",
                     lambda: verify_regions(recognized, verify_options,
@@ -997,13 +991,18 @@ def run_ocr(path, config: AeroConfig | None = None, *,
             degraded = True
             recovery_skip = "degraded — ngân sách thời gian vượt trước recovery"
         else:
+            if (recovery_options is None and gb is None
+                    and getattr(preprocessing_config, "small_text_context", False)):
+                from core.aero.quality.recovery import RecoveryOptions
+                limit = min(32, max(8, len(_get(recognized, "regions", ()) or ()) // 2))
+                recovery_options = RecoveryOptions(max_gap_signals=limit, max_recognitions=limit)
             # pixel gate: budget pixel toàn cục vượt ⇒ tắt consumer TÙY CHỌN
             # (redetection); variant retry trên buffer có sẵn không tốn pixel
             # decode mới nên vẫn chạy.
             if gb is not None and gb.max_total_pixels is not None \
                     and pixels_used is not None and pixels_used > gb.max_total_pixels:
                 pixel_gate = True
-                from core.aero.recovery import RecoveryOptions
+                from core.aero.quality.recovery import RecoveryOptions
                 base = recovery_options if recovery_options is not None \
                     else RecoveryOptions()
                 recovery_options = replace(base, enable_redetection=False)
@@ -1023,7 +1022,7 @@ def run_ocr(path, config: AeroConfig | None = None, *,
                                      buffers=b if b is not None else buffers,
                                      adapters=adapters)
             elif adapters:
-                from core.aero.verify_stage import verify_regions
+                from core.aero.quality.verify_stage import verify_regions
                 def reverify(payload):  # noqa: F811
                     b = payload.get("_reverify_buffers") \
                         if isinstance(payload, dict) else None
@@ -1046,7 +1045,7 @@ def run_ocr(path, config: AeroConfig | None = None, *,
                                        reverify=reverify,
                                        gap_hints=gap_hints))
             else:
-                from core.aero.recovery_stage import recover
+                from core.aero.quality.recovery_stage import recover
                 recovery, recseconds, recexc = run_stage(
                     "recovery",
                     lambda: recover(recognized, verified, recovery_options,
@@ -1147,3 +1146,28 @@ def run_ocr(path, config: AeroConfig | None = None, *,
         state_value = ProcessingState.SUCCESS.value
     transition(current, "FINALIZED", "finalize", f"state={state_value}", None)
     return build_result(state_value, rows_out)
+
+
+def _finalize_rows(rows):
+    out = []
+    seen = {}
+    for r in rows:
+        r.pop("_seq", None)
+        r.pop("_layout_key", None)
+        box = r.get("bbox")
+        if box and len(box) == 4 and box[2] > box[0] and box[3] > box[1]:
+            key = (tuple(box), unicodedata.normalize("NFC", r["text"]))
+            if key in seen:
+                index = seen[key]
+                kept = out[index]
+                if r["state"] == "verified" and kept["state"] != "verified":
+                    r["order"], r["row_id"] = index, kept["row_id"]
+                    out[index], kept, r = r, r, kept
+                kept["provenance"].setdefault("duplicates", []).append(dict(r))
+                continue
+            seen[key] = len(out)
+        i = len(out)
+        r["order"] = i
+        r["row_id"] = f"row-{i:03d}"
+        out.append(r)
+    return out

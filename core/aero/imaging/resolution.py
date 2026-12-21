@@ -31,8 +31,8 @@ import math
 import time
 from dataclasses import dataclass, field
 
-from core.aero.geometry import aspect_preserving_resize
-from core.aero.transforms import TransformChain
+from core.aero.imaging.geometry import aspect_preserving_resize
+from core.aero.imaging.transforms import TransformChain
 
 PLAN_VERSION = "aero-resolution-02"
 
@@ -673,7 +673,7 @@ def plan_resolution(inp: PlannerInput, config, budgets: ResolutionBudget | None 
                 "budget": budgets.max_total_planned_pixels})
 
         # --- coverage validation per scale (Task 8) ----------------------------------
-        from core.aero.coverage import validate_coverage
+        from core.aero.regions.coverage import validate_coverage
 
         coverage_reports = []
         for scale in scales:
@@ -802,5 +802,5 @@ def _matrix_of(chain: TransformChain) -> tuple:
 
 
 def _translate_of(tx: float, ty: float) -> tuple:
-    from core.aero.transforms import translate_transform
+    from core.aero.imaging.transforms import translate_transform
     return translate_transform(tx, ty)

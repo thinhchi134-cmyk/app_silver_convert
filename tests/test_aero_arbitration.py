@@ -12,10 +12,10 @@ from shapely.affinity import rotate
 from shapely.geometry import Polygon
 from PIL import Image
 
-from core.aero.arbitration import ArbitrationConfig
-from core.aero.arbitrate_stage import arbitrate, replay
+from core.aero.regions.arbitration import ArbitrationConfig
+from core.aero.regions.arbitrate_stage import arbitrate, replay
 from core.aero.controller import detect_and_arbitrate
-from core.aero.detection import build_candidate, candidate_boundary, DetectionBudget
+from core.aero.regions.detection import build_candidate, candidate_boundary, DetectionBudget
 from test_aero_detection import make_engine, make_tile_dict, IDENT_DICT
 from test_aero_detect_stage import FakeDetectorAdapter
 
@@ -161,7 +161,7 @@ class ArbitrationTests(unittest.TestCase):
     def test_offline_without_model_import(self):
         data=dict(state='success',candidates=[obs('a').to_dict()],rejected=[],report=dict(unprocessed_tiles=[]))
         code="""import json,sys
-from core.aero.arbitrate_stage import replay
+from core.aero.regions.arbitrate_stage import replay
 r=replay(json.load(sys.stdin))
 assert not any(x in sys.modules for x in ('paddle','paddleocr','core.ocr'))
 print(r.to_json())"""

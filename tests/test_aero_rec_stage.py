@@ -13,21 +13,21 @@ import unittest
 
 import numpy as np
 
-from core.aero.inference_cache import InferenceCache
-from core.aero.preprocessing import (
+from core.aero.recognizers.inference_cache import InferenceCache
+from core.aero.imaging.preprocessing import (
     PreprocessingExecutionReport,
     PreprocessingResult,
     PreprocessingVariant,
 )
-from core.aero.rec_adapters import BaseRecAdapter, RecInferenceError
-from core.aero.recognition import (
+from core.aero.recognizers.rec_adapters import BaseRecAdapter, RecInferenceError
+from core.aero.recognizers.recognition import (
     POLICY_ADAPTIVE,
     POLICY_BOUNDED_COMPARE,
     POLICY_PRIMARY_ONLY,
     RecognitionBudget,
     RecognitionOptions,
 )
-from core.aero.rec_stage import recognize_regions
+from core.aero.recognizers.rec_stage import recognize_regions
 from core.aero.types import ProcessingState
 
 
@@ -64,7 +64,7 @@ class FakeRec(BaseRecAdapter):
                 "reason": None if self._available else "fake unavailable"}
 
     def initialize(self):
-        from core.aero.recognition import RecModelCard
+        from core.aero.recognizers.recognition import RecModelCard
         self.inits += 1
         self._card = RecModelCard(
             engine=self.name, model_name=f"fake-{self.tag}", framework="fake",
@@ -72,7 +72,7 @@ class FakeRec(BaseRecAdapter):
         return self._card
 
     def run_batch(self, inputs):
-        from core.aero.rec_adapters import RecRawResult
+        from core.aero.recognizers.rec_adapters import RecRawResult
         out = []
         for item in inputs:
             self.calls.append(item.key)
@@ -185,6 +185,30 @@ class PrimaryOnlyTests(unittest.TestCase):
 
 
 class FallbackTests(unittest.TestCase):
+    def test_supported_letters_require_consistent_words_and_no_digits(self):
+        from core.aero.recognizers.rec_stage import _letter_consensus
+        from types import SimpleNamespace
+        def choose(*texts):
+            return _letter_consensus([
+                SimpleNamespace(rec_id=i, engine=i // 2, text=s)
+                for i, s in enumerate(texts)])
+        self.assertEqual(choose("KHUNG NHM", "KHUNG NHÔM", "'KHUNG NHÔM."), 1)
+        self.assertEqual(choose("RAY NHM DƯÓI", "RAY NHM DUÓI", "RAY NHÔM DƯỚI"), 2)
+        self.assertIsNone(choose("A2", "AB2", "AB2."))
+        self.assertIsNone(choose("KHUNG NHM", "KHUNG NHÔM", "KHUNG NAM"))
+
+    def test_literal_agreement_wins_even_when_first_read_is_confident(self):
+        v0 = variant("original:a", "original")
+        v1 = variant("original:a", "upscale")
+        a = FakeRec("a", plan={v0.variant_id: ("ok", "NHOM", 0.99),
+                                v1.variant_id: ("ok", "NHÔM")})
+        b = FakeRec("b", plan={v0.variant_id: ("ok", "NHÔM")})
+        result = recognize_regions(
+            preprocess_result([v0, v1]),
+            options(POLICY_ADAPTIVE, "fake_a", ("fake_b",), corroborate_letters=True),
+            adapters={"fake_a": a, "fake_b": b})
+        self.assertEqual(len(result.candidates), 3)
+        self.assertEqual(result.regions[0].consensus_id, result.candidates[1].rec_id)
 
     def test_primary_error_falls_back(self):
         v = variant("original:a", "original")
@@ -496,7 +520,7 @@ class DeskewFirstTests(unittest.TestCase):
     rung deskew (escalation adaptive dừng ở rung đầu chấp nhận được)."""
 
     def _quality(self, angle):
-        from core.aero.preprocessing import RegionQualityMetrics
+        from core.aero.imaging.preprocessing import RegionQualityMetrics
         return RegionQualityMetrics(
             laplacian_variance=None, contrast=200.0, noise_mad=None,
             impulse_fraction=0.0, polarity="dark_on_light", illumination=0.0,
@@ -553,6 +577,74 @@ class DeskewFirstTests(unittest.TestCase):
         pre = preprocess_result([v0, v1])
         a = FakeRec("a")
         recognize_regions(pre, options(POLICY_ADAPTIVE), adapters={"fake_a": a})
+        self.assertEqual(a.calls[0], v0.variant_id)
+
+
+class SmallTextFirstTests(unittest.TestCase):
+    """C40: small-text-first ladder — original chữ nhỏ (scale_px dưới ngưỡng)
+    đọc ra garbage KHÔNG rỗng vẫn acceptable=True nên chặn rung upscale;
+    ladder phải đặt variant upscale/context có buffer lên đầu (cùng lỗi cấu
+    trúc C38, trục chiều cao thay vì nghiêng)."""
+
+    def _quality(self, scale):
+        from core.aero.imaging.preprocessing import RegionQualityMetrics
+        return RegionQualityMetrics(
+            laplacian_variance=None, contrast=200.0, noise_mad=None,
+            impulse_fraction=0.0, polarity="dark_on_light", illumination=0.0,
+            orientation_deg=0.0, scale_px=scale, perspective=0.0,
+            saturation=0.0, blank=False)
+
+    def _variant(self, region, op, scale=None):
+        vid = f"{region}/{op}"
+        return PreprocessingVariant(vid, region, op, {"config_hash": "x"},
+                                    (16, 32), f"pixel-{vid}", [], [],
+                                    self._quality(scale) if scale is not None else None)
+
+    def test_small_original_upscale_wins_first_rung(self):
+        v0 = self._variant("original:a", "original", scale=11.0)
+        v1 = self._variant("original:a", "upscale")
+        pre = preprocess_result([v0, v1])
+        a = FakeRec("a", plan={v0.variant_id: ("ok", "LOCK NGIPA", 0.4),
+                               v1.variant_id: ("ok", "LƯỚI NHỰA", 0.8)})
+        result = recognize_regions(pre, options(POLICY_ADAPTIVE,
+                                               upscale_first_height_px=24.0),
+                                   adapters={"fake_a": a})
+        self.assertEqual(a.calls[0], v1.variant_id)
+        self.assertEqual(result.candidates[0].text, "LƯỚI NHỰA")
+        self.assertEqual(result.candidates[0].variant_ref, v1.variant_id)
+
+    def test_tall_original_stays_first(self):
+        v0 = self._variant("original:a", "original", scale=40.0)
+        v1 = self._variant("original:a", "upscale")
+        pre = preprocess_result([v0, v1])
+        a = FakeRec("a")
+        recognize_regions(pre, options(POLICY_ADAPTIVE, upscale_first_height_px=24.0), adapters={"fake_a": a})
+        self.assertEqual(a.calls[0], v0.variant_id)   # 40px >= ngưỡng 24px
+
+    def test_threshold_respected(self):
+        v0 = self._variant("original:a", "original", scale=24.0)
+        v1 = self._variant("original:a", "upscale")
+        pre = preprocess_result([v0, v1])
+        a = FakeRec("a")
+        recognize_regions(pre, options(POLICY_ADAPTIVE, upscale_first_height_px=24.0), adapters={"fake_a": a})
+        self.assertEqual(a.calls[0], v0.variant_id)   # 24px không < ngưỡng 24px
+
+    def test_disabled_keeps_original_first(self):
+        v0 = self._variant("original:a", "original", scale=11.0)
+        v1 = self._variant("original:a", "upscale")
+        pre = preprocess_result([v0, v1])
+        a = FakeRec("a")
+        recognize_regions(pre,
+                          options(POLICY_ADAPTIVE, upscale_first_height_px=None),
+                          adapters={"fake_a": a})
+        self.assertEqual(a.calls[0], v0.variant_id)
+
+    def test_no_upscale_variant_falls_back_to_original(self):
+        v0 = self._variant("original:a", "original", scale=11.0)
+        v1 = self._variant("original:a", "deskew")   # không phải upscale/context
+        pre = preprocess_result([v0, v1])
+        a = FakeRec("a")
+        recognize_regions(pre, options(POLICY_ADAPTIVE, upscale_first_height_px=24.0), adapters={"fake_a": a})
         self.assertEqual(a.calls[0], v0.variant_id)
 
 

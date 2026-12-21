@@ -7,8 +7,28 @@ import unittest
 import numpy as np
 from PIL import Image
 
-from core.aero.preprocessing import PreprocessingConfig,preprocess
+from core.aero.imaging.preprocessing import PreprocessingConfig,preprocess
 from tools.aero_preprocess import fixture
+from core.aero.imaging.restoration import measure, restore
+
+
+class RestorationTests(unittest.TestCase):
+    def test_dense_strokes_and_isolated_marks(self):
+        image = np.full((48, 120, 3), 255, dtype=np.uint8)
+        for x in range(5, 115, 15):
+            image[10:44, x:x+12] = 0
+        image[3:6, 20:23] = 0
+        for rgb in (image, 255-image):
+            profile = measure(rgb)
+            self.assertEqual(profile.dark_ink, rgb[0, 0, 0] == 255)
+            result = restore(rgb, profile, strong=True)
+            self.assertTrue(np.array_equal(result[3:6, 20:23], rgb[3:6, 20:23]))
+            self.assertLess(np.sum(result != rgb[0, 0, 0]), np.sum(rgb != rgb[0, 0, 0]))
+
+    def test_fine_strokes_not_eroded(self):
+        image = np.full((32, 100, 3), 255, dtype=np.uint8)
+        image[5:26, 4::7] = 0
+        self.assertTrue(np.array_equal(restore(image, measure(image), strong=True), image))
 
 
 class PreprocessingTests(unittest.TestCase):
@@ -29,6 +49,15 @@ class PreprocessingTests(unittest.TestCase):
 
     def test_PRE_01_clean(self):
         self.assertEqual([v.operation for v in self.case('clean').variants],['original'])
+
+    def test_small_context_keeps_inverse_and_budget(self):
+        result = self.case('small', small_text_context=True, max_variants=5)
+        for op in ('context', 'context_thin'):
+            self.routed(result, op)
+            v = next(item for item in result.variants if item.operation == op)
+            np.testing.assert_allclose(np.array(v.inverse) @ v.forward, np.eye(3))
+        capped = self.case('small', small_text_context=True, max_variants=1)
+        self.assertEqual([v.operation for v in capped.variants], ['original'])
 
     def test_PRE_02_contrast(self):
         self.routed(self.case('contrast'),'clahe')

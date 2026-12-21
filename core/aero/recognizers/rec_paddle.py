@@ -35,9 +35,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from core.aero.detection import sha256_json
-from core.aero.det_paddle_ppocr import _cache_root, checkpoint_digest
-from core.aero.rec_adapters import (
+from core.aero.regions.detection import sha256_json
+from core.aero.regions.det_paddle_ppocr import _cache_root, checkpoint_digest
+from core.aero.recognizers.rec_adapters import (
     BaseRecAdapter,
     RecAdapterError,
     RecInferenceError,
@@ -46,7 +46,7 @@ from core.aero.rec_adapters import (
     RecRawResult,
     register_recognizer,
 )
-from core.aero.recognition import RecModelCard
+from core.aero.recognizers.recognition import RecModelCard
 
 SCORE_SEMANTICS = ("rec_score — engine confidence của text nhận dạng, CHƯA "
                    "calibration; cấm so sánh trực tiếp với engine khác")

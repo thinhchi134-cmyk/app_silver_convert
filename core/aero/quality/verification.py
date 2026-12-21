@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from core.aero.detection import sha256_json
+from core.aero.regions.detection import sha256_json
 from core.aero.types import AeroEvent
 
 VERIFY_VERSION = "aero-recognition-verify-08"
@@ -71,7 +71,7 @@ class VerifyOptions:
     dictionary_path: str | None = None     # mặc định correction_dictionary.json
     extra_terms: tuple = ()                # bổ sung terms (test/CLI)
     llm_calls: int = 0                     # Phase 08: luôn 0 (không LLM)
-    enable_dictionary: bool = True
+    enable_dictionary: bool = False
     enable_vote: bool = True
 
     def to_dict(self) -> dict:

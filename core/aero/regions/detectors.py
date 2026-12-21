@@ -22,7 +22,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from core.aero.detection import DetectorCapabilities, DetectorConfig, DetectorIdentity
+from core.aero.regions.detection import DetectorCapabilities, DetectorConfig, DetectorIdentity
 
 
 # ---------------------------------------------------------------------------
@@ -195,7 +195,7 @@ def register_detector(cls: type) -> type:
 
 def create_detector(name: str, config: DetectorConfig | None = None) -> BaseDetectorAdapter:
     if name == 'paddle_ppocr_det' and name not in _ADAPTER_REGISTRY:
-        from core.aero import det_paddle_ppocr  # lazy registration; no model import
+        from core.aero.regions import det_paddle_ppocr  # lazy registration; no model import
         _ADAPTER_REGISTRY[name] = det_paddle_ppocr.PaddlePPDetAdapter
     cls = _ADAPTER_REGISTRY.get(name)
     if cls is None:

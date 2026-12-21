@@ -14,12 +14,12 @@ import unittest
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from core.aero.rec_adapters import RecInput, UnsupportedRecInputError
-from core.aero.recognition import RecognitionOptions
-from core.aero.rec_stage import recognize_regions
+from core.aero.recognizers.rec_adapters import RecInput, UnsupportedRecInputError
+from core.aero.recognizers.recognition import RecognitionOptions
+from core.aero.recognizers.rec_stage import recognize_regions
 
 try:
-    from core.aero.rec_paddle import PaddleRecAdapter, PaddleRecConfig, _cache_root
+    from core.aero.recognizers.rec_paddle import PaddleRecAdapter, PaddleRecConfig, _cache_root
     _PADDLE_OK = True
     _IMPORT_ERR = None
 except Exception as exc:  # noqa: BLE001
@@ -100,7 +100,7 @@ class PaddleRecStageRealTests(unittest.TestCase):
     """Stage thật (1 region, 1 ảnh tổng hợp) qua PreprocessingResult thật."""
 
     def test_stage_end_to_end_with_real_engine(self):
-        from core.aero.preprocessing import (
+        from core.aero.imaging.preprocessing import (
             PreprocessingExecutionReport,
             PreprocessingResult,
             PreprocessingVariant,

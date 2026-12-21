@@ -45,7 +45,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.aero.budgets import GlobalBudgets  # noqa: E402
 from core.aero.controller import ControllerOptions, run_ocr  # noqa: E402
-from core.aero.recognition import REC_POLICIES  # noqa: E402
+from core.aero.recognizers.recognition import REC_POLICIES  # noqa: E402
 from core.aero.types import sha256_file  # noqa: E402
 from tools.aero_recover import (  # noqa: E402
     _build_det_pool,
@@ -66,7 +66,7 @@ OK_STATES = ("success", "partial", "degraded", "not_applicable")
 
 def _load_verify_options(args):
     """VerifyOptions từ --verify-config JSON; llm_calls ép 0 (không LLM)."""
-    from core.aero.verification import VerifyOptions
+    from core.aero.quality.verification import VerifyOptions
     data = {}
     if getattr(args, "verify_config", None):
         data = json.loads(Path(args.verify_config).read_text(encoding="utf-8"))
@@ -106,6 +106,12 @@ def _with_language_routing(args, rec_options):
         return rec_options, names
     from dataclasses import replace
     rec_options = replace(rec_options, language_routing=True)
+    # Plug-in VietOCR living ngoài core/aero (isolation C29) — phải được import
+    # để đăng ký registry trước khi rec_stage tạo adapter probe.
+    try:
+        import tools.aero_rec_vietocr  # noqa: F401
+    except ImportError as exc:
+        raise SystemExit(f"--language-routing cần plug-in VietOCR (tools/aero_rec_vietocr.py): {exc}")
     for extra in (rec_options.routing_probe_engine,
                   rec_options.routing_nonvi_engine):
         if extra not in names:
@@ -123,10 +129,22 @@ def _with_deskew_first(args, rec_options):
     return rec_options
 
 
+def _with_upscale_first(args, rec_options):
+    """--no-upscale-first: tắt small-text-first ladder (C40) — original đứng
+    đầu kể cả khi chữ nhỏ. Mặc định BẬT (upscale_first_height_px=24.0) để
+    rung upscale/context không bị garbage-read của original chặn (cùng lỗi
+    cấu trúc C38, trục chiều cao)."""
+    from dataclasses import replace
+    if getattr(args, "no_upscale_first", False):
+        return replace(rec_options, upscale_first_height_px=None)
+    return rec_options
+
+
 def _cmd_run(args) -> int:
     rec_options = _load_rec_options(args)
     rec_options, names = _with_language_routing(args, rec_options)
     rec_options = _with_deskew_first(args, rec_options)
+    rec_options = _with_upscale_first(args, rec_options)
     recovery_options = _load_recovery_options(args)
     verify_options = _load_verify_options(args)
     gap_hints = _load_gap_hints(args)
@@ -152,7 +170,7 @@ def _cmd_run(args) -> int:
 
 
 def _cmd_run_manifest(args) -> int:
-    from core.aero.inference_cache import InferenceCache
+    from core.aero.recognizers.inference_cache import InferenceCache
 
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     entries = manifest.get("entries", [])
@@ -164,6 +182,7 @@ def _cmd_run_manifest(args) -> int:
     rec_options = _load_rec_options(args)
     rec_options, names = _with_language_routing(args, rec_options)
     rec_options = _with_deskew_first(args, rec_options)
+    rec_options = _with_upscale_first(args, rec_options)
     recovery_options = _load_recovery_options(args)
     verify_options = _load_verify_options(args)
     gap_hints = _load_gap_hints(args)
@@ -268,6 +287,9 @@ def main(argv=None) -> int:
         p.add_argument("--no-deskew-first", action="store_true",
                        help="tắt rectify-first ladder (C38): original đứng đầu "
                            "kể cả khi nghiêng đo được (A/B baseline)")
+        p.add_argument("--no-upscale-first", action="store_true",
+                       help="tắt small-text-first ladder (C40): original đứng "
+                           "đầu kể cả khi chữ nhỏ (A/B baseline)")
         p.add_argument("--rec-config", help="file JSON RecognitionOptions")
         p.add_argument("--config", help="file JSON RecoveryOptions")
         p.add_argument("--verify-config", help="file JSON VerifyOptions (llm ép 0)")

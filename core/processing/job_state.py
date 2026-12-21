@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 from uuid import uuid4
+from core.processing.image_outputs import batch_folders, batch_lines
 
 
 ERROR_STATES = {"FAILED", "MISSING", "AMBIGUOUS", "HASH_MISMATCH", "UNSUPPORTED"}
@@ -95,10 +96,12 @@ def summarize_errors(output, jobs, completed, *, stopped_batch=None):
     temp = report.with_suffix(".tmp")
     with temp.open("wb") as dest:
         for batch, _, folder in jobs:
-            source = folder / "errors.jsonl"
-            if batch["batch_id"] in completed and source.is_file():
-                with source.open("rb") as stream:
-                    shutil.copyfileobj(stream, dest)
+            if batch["batch_id"] in completed:
+                for part in batch_folders(folder):
+                    source = part / "errors.jsonl"
+                    if source.is_file():
+                        with source.open("rb") as stream:
+                            shutil.copyfileobj(stream, dest)
         if stopped_batch:
             dest.write((json.dumps(stopped_batch, ensure_ascii=False) + "\n").encode("utf-8"))
     publish_errors(temp, report)
@@ -111,11 +114,8 @@ def summarize(output, jobs, completed, partial=None):
         for batch, _, folder in jobs:
             if batch["batch_id"] not in completed:
                 continue
-            with (folder / "silver_filled.jsonl").open(encoding="utf-8-sig") as stream:
-                for line in stream:
-                    if not line.strip():
-                        continue
-                    all_rows.write(line.rstrip("\r\n") + "\n")
+            for line in batch_lines(folder / "silver_filled.jsonl"):
+                all_rows.write(line.rstrip("\r\n") + "\n")
         if partial:
             with partial.open(encoding="utf-8") as stream:
                 shutil.copyfileobj(stream, all_rows)

@@ -12,9 +12,9 @@ import unittest
 import numpy as np
 
 from core.aero.controller import ControllerOptions, run_ocr
-from core.aero.langdetect import detect_language
-from core.aero.rec_stage import recognize_regions
-from core.aero.recognition import (
+from core.aero.recognizers.langdetect import detect_language
+from core.aero.recognizers.rec_stage import recognize_regions
+from core.aero.recognizers.recognition import (
     POLICY_PRIMARY_ONLY,
     RecognitionBudget,
     RecognitionOptions,
@@ -31,6 +31,15 @@ def _opts(primary="fake_a", **kw):
 
 
 class DetectLanguageTests(unittest.TestCase):
+    def test_word_views_preserve_vowel_shape_and_require_alignment(self):
+        from core.aero.recognizers.rec_stage import _tone_base, _word_views
+        self.assertEqual(_tone_base("MUỐI"), _tone_base("MUỖI"))
+        self.assertNotEqual(_tone_base("MUỐI"), _tone_base("MUOI"))
+        image = np.full((30, 120, 3), 255, dtype=np.uint8)
+        image[4:25, 10:50] = image[4:25, 65:110] = 0
+        self.assertEqual([i for i, _ in _word_views(image, "NHÀ PHỐ", "NHÀ PHÔ")], [1])
+        self.assertFalse(list(_word_views(image, "NHÀ PHỐ", "NHÀ")))
+
     def test_diacritics_vie(self):
         self.assertEqual(detect_language("Cửa lưới chống muỗi"), "vie")
 
@@ -72,6 +81,26 @@ class RoutingStageTests(unittest.TestCase):
         }
         return recognize_regions(self.prep, options or _opts(),
                                  budget or self.budget, adapters=adapters)
+
+    def test_app_keeps_first_read_for_digit_change_or_below_minimum(self):
+        for text, score in [("Nhà 12", 0.99), ("Nhà 10", 0.72)]:
+            with self.subTest(text=text):
+                result = self._run({"r1/original": ("ok", "NHA 10", 0.96)},
+                                   {"r1/original": ("ok", text, score)}, None,
+                                   options=_opts(corroborate_letters=True, output_minimum=0.85))
+                selected = result.regions[0].consensus_id
+                self.assertEqual(next(c.text for c in result.candidates if c.rec_id == selected), "NHA 10")
+
+    def test_padded_read_requires_agreement(self):
+        self.prep = preprocess_result([variant("r1", op) for op in
+                                       ("original", "context", "context_thin")])
+        for second, expected in [("NHÀ PHỐ", "NHÀ PHỐ"), ("CỬA GỖ", "CA S SOI LUOI")]:
+            result = self._run(None, {"r1/original": ("ok", "NHÀ MÁY", .6),
+                                      "r1/context": ("ok", "NHÀ PHỐ", .94),
+                                      "r1/context_thin": ("ok", second, .9)}, None,
+                               options=_opts(corroborate_letters=True, output_minimum=.85))
+            winner = result.regions[0].consensus_id
+            self.assertEqual(next(c.text for c in result.candidates if c.rec_id == winner), expected)
 
     def test_vi_region_uses_probe_text(self):
         res = self._run(None, None, None)
@@ -121,6 +150,18 @@ class RoutingStageTests(unittest.TestCase):
         self.assertIn("digit_mismatch_routed_firstpass", rs.reasons)
         self.assertTrue(any(e.code == "language_routing_digit_mismatch"
                             for e in res.events))
+
+    def test_digit_mismatch_keeps_firstpass_consensus(self):
+        # C41 digit-safe: probe sai chữ số ⇒ KHÔNG phát hành text probe kể cả
+        # khi corroborate_letters OFF — chữ số là vùng không mơ hồ; consensus
+        # giữ first-pass, routed chỉ còn candidate + cờ guard.
+        res = self._run({"r1/original": ("ok", "Hotline 0907673791")},
+                        {"r1/original": ("ok", "Số 0007673791")}, None)
+        rs = res.regions[0]
+        selected = next(c.text for c in res.candidates
+                        if c.rec_id == rs.consensus_id)
+        self.assertEqual(selected, "Hotline 0907673791")
+        self.assertIn("digit_mismatch_routed_firstpass", rs.reasons)
 
     def test_word_mismatch_flagged(self):
         # Khác cấp từ (skeleton lệch) ⇒ guard word; khác DẤU thuần ⇒ KHÔNG flag

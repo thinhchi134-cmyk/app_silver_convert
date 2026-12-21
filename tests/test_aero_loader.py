@@ -1,4 +1,4 @@
-"""Unit tests cho core/aero/loader.py (Phase 01, Task 1/2).
+"""Unit tests cho core/aero/imaging/loader.py (Phase 01, Task 1/2).
 
 Đối chiếu EXIF-orientation với chính PIL (ImageOps.exif_transpose) làm ground
 truth; kiểm file-preservation (sha256 trước/sau), bomb guard không nâng limit,
@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.aero.loader import load_image  # noqa: E402
+from core.aero.imaging.loader import load_image  # noqa: E402
 from core.aero.types import AeroConfig, ProcessingState, sha256_file  # noqa: E402
 
 

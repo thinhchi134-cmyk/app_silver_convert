@@ -81,6 +81,7 @@ try {
         $options = @('-m','silver_transfer','run','--template',$file,'--raw-root',$RawRoot,
             '--out',$run,'--recover','--auto-convert','--index')
         if ($OdaPath) { $options += @('--oda-path',$OdaPath) }
+        if ($batch.processing_group -eq 'anh-ocr') { $options += '--defer-handoff' }
         if ($batch.processing_group -in @('anh-ocr','pdf','archive')) {
             $options += @('--ocr','paddle','--ocr-device',$OcrDevice)
         }
@@ -88,8 +89,16 @@ try {
         & $OcrPython @options
         if ($LASTEXITCODE -ne 0) { throw "Batch $($batch.batch_id) failed with exit code $LASTEXITCODE" }
         if ($batch.processing_group -eq 'anh-ocr') {
-            & node (Join-Path $PSScriptRoot 'split_image_ocr_results.mjs') (Join-Path $run 'silver_filled.jsonl')
+            $withoutText = & $OcrPython -m core.processing.image_outputs (Join-Path $run 'silver_filled.jsonl') --prepare
             if ($LASTEXITCODE -ne 0) { throw "OCR result split failed for $($batch.batch_id)" }
+            foreach ($part in @($run, $withoutText)) {
+                $silver = Join-Path $part 'silver_filled.jsonl'
+                if ((Get-Item -LiteralPath $silver).Length -eq 0) { continue }
+                & $OcrPython -m silver_transfer index build --silver $silver --raw-root $RawRoot --out (Join-Path $part 'search')
+                if ($LASTEXITCODE -ne 0) { throw "Index failed for $part" }
+                & $OcrPython -m silver_transfer finalize --silver $silver --raw-root $RawRoot --out (Join-Path $part 'handoff')
+                if ($LASTEXITCODE -ne 0) { throw "Finalize failed for $part" }
+            }
         }
         Write-Output "Silver JSONL: $run/silver_filled.jsonl"
     }

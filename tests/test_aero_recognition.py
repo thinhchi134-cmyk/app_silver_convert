@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from core.aero.recognition import (
+from core.aero.recognizers.recognition import (
     POLICY_ADAPTIVE,
     POLICY_BOUNDED_COMPARE,
     POLICY_PRIMARY_ONLY,

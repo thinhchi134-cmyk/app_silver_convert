@@ -19,12 +19,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.aero.budgets import BudgetLedger  # noqa: E402
 from core.aero.evidence import EvidenceRef, EvidenceStore  # noqa: E402
-from core.aero.geometry import (  # noqa: E402
+from core.aero.imaging.geometry import (  # noqa: E402
     CoordinateMapper,
     aspect_preserving_resize,
     normalized_size,
 )
-from core.aero.metrics import (  # noqa: E402
+from core.aero.imaging.metrics import (  # noqa: E402
     GRAD_STRONG,
     METHOD_VERSIONS,
     brightness_stats,

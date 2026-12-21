@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from core.aero.rec_adapters import (
+from core.aero.recognizers.rec_adapters import (
     BaseRecAdapter,
     RecAdapterError,
     RecInitError,
@@ -14,7 +14,7 @@ from core.aero.rec_adapters import (
     create_recognizer,
     register_recognizer,
 )
-from core.aero.recognition import RecModelCard
+from core.aero.recognizers.recognition import RecModelCard
 
 
 class RecInputContractTests(unittest.TestCase):
@@ -91,8 +91,12 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(adapter2.name, "tesseract_rec")
 
     def test_unknown_name_points_to_plugin(self):
-        with self.assertRaises(RecInitError) as ctx:
-            create_recognizer("vietocr_rec")
+        from unittest.mock import patch
+        from core.aero.recognizers import rec_adapters
+        # Simulate a process before the optional plug-in was imported.
+        with patch.dict(rec_adapters._ADAPTER_REGISTRY, clear=True):
+            with self.assertRaises(RecInitError) as ctx:
+                create_recognizer("vietocr_rec")
         self.assertEqual(ctx.exception.code, "unknown_recognizer")
         self.assertIn("vietocr", ctx.exception.message + str(ctx.exception.detail))
 

@@ -137,12 +137,71 @@ def _merge_native(page, recovered, candidates):
     return native + supplement
 
 
+def _hybrid_images(page, read_region, errors):
+    """Supplement native text with OCR from visible raster placements only."""
+    import pymupdf
+    from core.ocr.ocr_router import PDF_SCALE, overlaps
+
+    rotation = page.rotation_matrix
+    clips = {}
+    for info in page.get_image_info():
+        rect = (pymupdf.Rect(info["bbox"]) * rotation) & page.rect
+        if not rect.is_empty and not rect.is_infinite:
+            clips[tuple(rect)] = rect
+    if not clips:
+        return []
+    native = [(pymupdf.Rect(w[:4]) * rotation) * PDF_SCALE
+              for w in page.get_text("words") if w[4].strip()]
+    candidates = []
+    for clip in clips.values():
+        try:
+            rows = read_region(page, clip)
+        except Exception as exc:
+            errors.append(f"page {page.number+1} image {tuple(clip)}: {type(exc).__name__}: {exc}")
+            continue
+        for row in rows:
+            meta = row["provenance"]
+            box = pymupdf.Rect(meta["bbox"])
+            if box.is_empty or not row["content"].strip():
+                continue
+            # A word touching one end of a long new label must not hide the label.
+            covered = sum((word & box).get_area() for word in native if word.intersects(box))
+            if covered >= 0.5 * box.get_area():
+                continue
+            meta.update(pdf_text_method="ocr_image_region", pdf_image_rect_points=tuple(clip))
+            candidates.append(row)
+
+    def bounds(row):
+        return row["provenance"]["bbox"]
+
+    def normalized(row):
+        return "".join(unicodedata.normalize("NFC", row["content"]).casefold().split())
+
+    kept = []
+    for row in sorted(candidates, key=lambda r: -len(normalized(r))):
+        if any(overlaps(bounds(row), bounds(other)) and normalized(row) in normalized(other)
+               for other in kept):
+            continue
+        kept.append(row)
+    # Slight differences in detected tops must not reorder words on one line.
+    lines = []
+    for row in sorted(kept, key=lambda r: bounds(r)[1]):
+        _, top, _, bottom = bounds(row)
+        if not lines or top >= lines[-1][0]:
+            lines.append([bottom, []])
+        lines[-1][0] = min(lines[-1][0], bottom)
+        lines[-1][1].append(row)
+    return [row for _, line in lines for row in sorted(line, key=lambda r: bounds(r)[0])]
+
+
 def read(path, ext, ocr, *, filetype=None):
     chunks = []
     import pymupdf
 
     scanned_pages = 0
     fallback_pages = 0
+    hybrid_pages = 0
+    read_region = getattr(ocr, "pdf_region", None) if filetype is None else None
     unresolved_pages = 0
     errors: list[str] = []
     with pymupdf.open(path, filetype=filetype) as doc:
@@ -225,6 +284,17 @@ def read(path, ext, ocr, *, filetype=None):
                         provenance["verified_encoding"] = next(iter(legacy_encodings))
                     result["provenance"] = provenance
                 chunks.append(result)
+                if callable(read_region) and not requires_ocr:
+                    try:
+                        extra = _hybrid_images(page, read_region, errors)
+                    except Exception as exc:
+                        errors.append(f"page {page_number} hybrid OCR: {type(exc).__name__}: {exc}")
+                        continue
+                    if extra:
+                        hybrid_pages += 1
+                    for item in extra:
+                        item["chunk_no"] = len(chunks) + 1
+                        chunks.append(item)
             else:
                 scanned_pages += 1
                 if ocr is not None:
@@ -238,6 +308,8 @@ def read(path, ext, ocr, *, filetype=None):
                         errors.append(f"page {page_number}: {ocr_error}")
 
     notes = []
+    if hybrid_pages:
+        notes.append(f"Hybrid image OCR used on {hybrid_pages} page(s)")
     if scanned_pages:
         notes.append(f"{scanned_pages} page(s) had no embedded text")
     if fallback_pages:
@@ -248,7 +320,7 @@ def read(path, ext, ocr, *, filetype=None):
         notes.append("OCR notes: " + " | ".join(errors[:8]))
     detail = "; ".join(notes)
 
-    partial = bool(scanned_pages or fallback_pages or unresolved_pages or errors)
+    partial = bool(scanned_pages or fallback_pages or hybrid_pages or unresolved_pages or errors)
     if not chunks:
         return chunks, page_count, detail, "METADATA_ONLY", False
     return chunks, page_count, detail, "PARTIAL" if partial else "SUCCESS", not partial

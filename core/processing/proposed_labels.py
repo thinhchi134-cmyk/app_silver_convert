@@ -1,6 +1,8 @@
 """Offline Silver label proposals and resumable per-batch reporting."""
 
 from collections import Counter
+from contextlib import closing
+from core.processing.image_outputs import batch_lines
 from core.processing.unicode_normalizer import normalize_record
 import csv
 import json
@@ -203,7 +205,7 @@ def write_report(output, jobs, completed, pending=None):
             elif key == pending:
                 path = folder / "labels.partial.jsonl"
             saved = 0
-            with path.open(encoding="utf-8-sig") as rows:
+            with closing(batch_lines(path)) as rows:
                 for line in rows:
                     if not line.strip():
                         continue
