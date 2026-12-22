@@ -25,6 +25,8 @@ from core.ai.ai_client import DEFAULT_MODEL, OllamaClient
 from core.ai.agents import ROLES, run_agents
 from core.processing.pause import FILE_PAUSE_REQUEST, PAUSE_REQUEST, PAUSED_EXIT_CODE
 from core.processing.job_history import checkpoint_path, job_identity, lock_job
+from core.processing.cost_preflight import PRIORITY_RANK, PreflightConfig, estimate_path
+from core.processing.job_queue import JobQueue, job_id_for, plan_order
 from core.processing.record_progress import emit_record
 from core.processing.source_protection import guard_destination, verify_source
 from core.processing.proposed_labels import label_batch, write_report
@@ -198,6 +200,18 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         settings["export_ifc_elements"] = True
     if getattr(options, "cad_unicode_debug", False):
         settings["cad_unicode_debug"] = True
+    # Smart Priority Queue — chỉ ghi setting KHÁC mặc định để kiểm tra resume
+    # không phá checkpoint của job cũ tạo trước khi có tính năng này.
+    if getattr(options, "no_priority_queue", False):
+        settings["no_priority_queue"] = True
+    if getattr(options, "defer_after_priority", "P3") != "P3":
+        settings["defer_after_priority"] = options.defer_after_priority
+    if getattr(options, "max_batch_retries", 2) != 2:
+        settings["max_batch_retries"] = options.max_batch_retries
+    if tuple(getattr(options, "preflight_brackets", (10, 50, 100))) != (10, 50, 100):
+        settings["preflight_brackets"] = list(options.preflight_brackets)
+    if getattr(options, "preflight_p5_pages", 400) != 400:
+        settings["preflight_p5_pages"] = options.preflight_p5_pages
     if options.resume:
         if state["settings"] != settings:
             raise ValueError("Cấu hình phải giống lần chạy đầu để tiếp tục.")
@@ -236,6 +250,11 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
 
     layout, jobs = read_jobs(manifest, output, options.processing_group)
     completed = set(state["completed_batches"])
+    uploader = None
+    if layout and options.test_limit is None:
+        from core.export.folder_exporter import IncrementalExport, identity
+        limit = json.loads(manifest.read_text(encoding="utf-8-sig"))["batch_size_limit"]
+        uploader = IncrementalExport(output, limit)
     if options.resume and state["status"] == "paused":
         (output / PAUSE_REQUEST).unlink(missing_ok=True)
         (output / FILE_PAUSE_REQUEST).unlink(missing_ok=True)
@@ -244,16 +263,31 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
     project_files_saved = Counter()
     by_name, by_relative = file_index(raw)
     match_counts = {}
+    partial_matches = {}
+    pending_records = {}
     for batch, template, _ in jobs:
         matched = 0
+        matched_ids = set()
+        batch_id = batch["batch_id"]
+        keep = batch_id not in completed and not options.no_priority_queue
+        records = []
         with template.open(encoding="utf-8-sig") as stream:
             for line in stream:
                 if not line.strip():
                     continue
-                path, _ = resolve_file(json.loads(line), raw, by_name, by_relative)
+                record = json.loads(line)
+                path, _ = resolve_file(record, raw, by_name, by_relative)
                 if path is not None:
                     matched += 1
-        match_counts[batch["batch_id"]] = matched
+                    if uploader:
+                        matched_ids.add(identity(record))
+                    if keep:
+                        records.append((record, path))
+        if uploader and 0 < matched < batch["record_count"]:
+            partial_matches[batch_id] = matched_ids
+        match_counts[batch_id] = matched
+        if keep:
+            pending_records[batch_id] = records
     output.mkdir(parents=True, exist_ok=True)
     save_json(output / "skipped_batches.json", {
         "batch_ids": [batch["batch_id"] for batch, _, _ in jobs
@@ -282,6 +316,69 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         done=sum(match_counts.get(batch["batch_id"], batch["record_count"])
                  for batch, _, _ in jobs if batch["batch_id"] in completed),
     )
+    # --- Smart Priority Queue: preflight → SQLite queue → kế hoạch P0–P3 / defer ---
+    queue = None
+    plan = None
+    if not options.no_priority_queue:
+        try:
+            queue = JobQueue(job / "queue.sqlite")
+            recovered = queue.recover_processing()
+            if recovered:
+                log_event(log, f"Queue: khôi phục {recovered} job PROCESSING về PENDING "
+                               "(worker cũ đã chết — lock_job đã được process mới nắm).")
+            preflight = PreflightConfig(
+                scan_brackets=tuple(getattr(options, "preflight_brackets", (10, 50, 100))),
+                p5_ocr_pages=getattr(options, "preflight_p5_pages", 400),
+            )
+            tasks = []
+            for batch_id, records in pending_records.items():
+                for record, path in records:
+                    try:
+                        tasks.append((batch_id, job_id_for(record), path))
+                    except ValueError:
+                        continue
+            estimates = {}
+            if tasks:
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    futures = {pool.submit(estimate_path, path, preflight): (batch_id, jid)
+                               for batch_id, jid, path in tasks}
+                    for future in as_completed(futures):
+                        batch_id, jid = futures[future]
+                        try:
+                            estimates.setdefault(batch_id, {})[jid] = future.result()
+                        except Exception as exc:  # estimate_path không raise; phòng hờ
+                            log_event(log, f"Preflight bỏ qua một tệp: {type(exc).__name__}: {exc}")
+                log_event(log, f"Preflight: ước lượng chi phí {len(tasks)} tệp "
+                               "(metadata + sample ≤5 trang, không OCR/render).")
+            for batch_id, records in pending_records.items():
+                queue.sync_batch(batch_id, [record for record, _ in records],
+                                 estimates.get(batch_id))
+            queue.mark_batches_completed(completed)
+            aggregates = queue.batch_aggregates(pending_records)
+            plan = plan_order(jobs, aggregates, completed,
+                              getattr(options, "defer_after_priority", "P3"))
+            deferred_count = 0
+            for batch, _, _, meta in plan:
+                if meta["phase"] == 1:
+                    deferred_count += 1
+                    log_event(log, queue.deferred_reason(batch["batch_id"])
+                              or f"[DEFERRED] {batch['batch_id']} · Priority: {meta['priority']}")
+                    queue.set_batch_status(batch["batch_id"], "DEFERRED")
+            progress("queue", total_files=sum(len(r) for r in pending_records.values()),
+                     **queue.stats())
+            log_event(log, f"Xếp hàng ưu tiên: {len(plan)} lô chờ xử lý "
+                           f"({deferred_count} lô defer sang pha sau).")
+        except Exception as exc:  # safety valve: hàng đợi lỗi ⇒ chạy theo thứ tự manifest
+            log_event(log, f"Không dựng được hàng đợi ưu tiên, chạy theo thứ tự manifest: "
+                           f"{type(exc).__name__}: {exc}")
+            queue = None
+            plan = None
+    if plan is None:
+        plan = [(batch, template, directory,
+                 {"priority": "", "estimated_cost": 0.0, "phase": 0, "manifest_index": index})
+                for index, (batch, template, directory) in enumerate(jobs)
+                if batch["batch_id"] not in completed]
     if options.resume:
         log_event(log, f"Tiếp tục job. Đã hoàn tất {len(completed)}/{len(jobs)} lô.")
         for batch, _, directory in jobs:
@@ -289,20 +386,64 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                 for folder in batch_folders(directory):
                     if not (folder / "errors.jsonl").is_file():
                         save_batch_errors(folder)
-        summarize_errors(job, jobs, completed)
-    for number, (batch, template, directory) in enumerate(jobs, 1):
-        if batch["batch_id"] in completed:
-            if not all((folder / "silver_filled.jsonl").is_file() for folder in batch_folders(directory)):
+        summarize_errors(job, jobs, completed, stopped_batches=state.get("failed_details", ()))
+    publish_order = list(state.get("publish_order") or [])
+    published_ids = set(publish_order)
+
+    def publish_batch(batch):
+        if not uploader:
+            return
+        selected = partial_matches.get(batch["batch_id"])
+        if selected is not None:
+            batch = dict(batch, records=[r for r in batch["records"] if identity(r) in selected],
+                         record_count=match_counts[batch["batch_id"]])
+        count = uploader.publish(batch)
+        if batch["batch_id"] not in published_ids:
+            published_ids.add(batch["batch_id"])
+            publish_order.append(batch["batch_id"])
+            state["publish_order"] = publish_order
+            save_json(checkpoint, state)
+        log_event(log, f"Upload ready: {batch['batch_id']} · {count} JSONL")
+        progress("batch_exported", path=str(output / "upload_ready"), files=count)
+
+    if uploader:
+        # Validate + replay publish order: số chunk trong upload_ready nhất quán
+        # với lần chạy gốc dù thứ tự xử lý lô thay đổi (spec §7).
+        for batch, _, directory in jobs:
+            if batch["batch_id"] in completed and not all(
+                    (folder / "silver_filled.jsonl").is_file() for folder in batch_folders(directory)):
                 raise ValueError(f"Thiếu kết quả của lô đã đánh dấu hoàn tất: {batch['batch_id']}")
-            continue
-        matched = match_counts.get(batch["batch_id"], batch["record_count"])
+        by_id = {batch["batch_id"]: batch for batch, _, _ in jobs}
+        if publish_order:
+            for batch_id in publish_order:
+                if batch_id in by_id:
+                    publish_batch(by_id[batch_id])
+        else:
+            for batch, _, _ in jobs:
+                if batch["batch_id"] in completed:
+                    publish_batch(batch)
+
+    queue_list = list(plan)
+    cursor = 0
+    failed_ids = []
+    while cursor < len(queue_list):
+        batch, template, directory, meta = queue_list[cursor]
+        cursor += 1
+        batch_id = batch["batch_id"]
+        number = cursor
+        matched = match_counts.get(batch_id, batch["record_count"])
         if not matched:
-            log_event(log, f"Bỏ qua lô {number}/{len(jobs)}: {batch['record_count']} tệp không đối chiếu được trong thư mục nguồn.")
-            progress("batch", number=number, total=len(jobs), group=batch["processing_group"],
+            log_event(log, f"Bỏ qua lô {number}/{len(queue_list)}: {batch['record_count']} tệp không đối chiếu được trong thư mục nguồn.")
+            progress("batch", number=number, total=len(queue_list), group=batch["processing_group"],
                      project=batch.get("project"), files=0)
             continue
         if (output / PAUSE_REQUEST).is_file() or (output / FILE_PAUSE_REQUEST).is_file():
             return pause_job(output, job, jobs, completed, checkpoint, state, log)
+        if queue:
+            queue.set_batch_status(batch_id, "PROCESSING", started=True)
+            progress("batch_processing", batch=batch_id, priority=meta["priority"],
+                     estimated_cost=round(meta["estimated_cost"], 1),
+                     phase="defer" if meta["phase"] else "main")
         labeling = state.get("label_batch") == batch["batch_id"]
         if directory.exists() and not labeling:
             for folder in list(batch_folders(directory)):
@@ -318,7 +459,7 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
             if labeling:
                 calls = state["label_batch_calls"]
             else:
-                calls = process_batch(options, raw, oda, tesseract, batch, template, directory, number, len(jobs), log, remaining,
+                calls = process_batch(options, raw, oda, tesseract, batch, template, directory, number, len(queue_list), log, remaining,
                                       pause_file=output / FILE_PAUSE_REQUEST, reuse=reuse)
             published = labeling and (directory / MARKER).is_file()
             if (options.proposed_labels or options.agents) and not published:
@@ -326,22 +467,22 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                 state.update(label_batch=batch["batch_id"], label_batch_calls=calls, status="running")
                 save_json(checkpoint, state)
                 if options.agents:
-                    log_event(log, f"Chạy Agent Ollama cho lô {number}/{len(jobs)}")
+                    log_event(log, f"Chạy Agent Ollama cho lô {number}/{len(queue_list)}")
                     def agent_event(event):
                         stage = ROLES.get(event["role"], "Agent")
                         name = event["name"]
                         if event["member"]:
                             name += " → " + event["member"]
                         quota = event["limit"] or "∞"
-                        line = (f"Lô {number}/{len(jobs)} · AI đã lưu {event['saved']}/{event['total']} "
+                        line = (f"Lô {number}/{len(queue_list)} · AI đã lưu {event['saved']}/{event['total']} "
                                 f"· {name} · {stage} · {event['message']} · {event['seconds']}s "
                                 f"· Gọi {event['calls']}/{quota} · Cache {event['hits']}")
                         log_event(log, " ".join(line.splitlines()))
-                        progress("agent", **event, stage=stage, batch=number, batches=len(jobs))
+                        progress("agent", **event, stage=stage, batch=number, batches=len(queue_list))
                     done = run_agents(directory, output / FILE_PAUSE_REQUEST, options.agents,
                                       options.proposed_labels, notify=agent_event, total=batch["record_count"])
                 else:
-                    log_event(log, f"Đề xuất nhãn cho lô {number}/{len(jobs)}: {batch['batch_id']}")
+                    log_event(log, f"Đề xuất nhãn cho lô {number}/{len(queue_list)}: {batch['batch_id']}")
                     done = label_batch(directory, output / FILE_PAUSE_REQUEST)
                 if not done:
                     if options.proposed_labels:
@@ -384,9 +525,10 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                                      "--silver", str(silver), "--raw-root", str(raw),
                                      "--out", str(part / folder), *extra], log, cwd=ENGINE)
                 save_batch_errors(part)
+            publish_batch(batch)
             if options.vlm_limit:
                 remaining -= calls
-        except (OSError, subprocess.CalledProcessError) as error:
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
             if isinstance(error, subprocess.CalledProcessError) and error.returncode == PAUSED_EXIT_CODE:
                 snapshot = job / "paused-files"
                 snapshot.mkdir(exist_ok=True)
@@ -398,22 +540,48 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                     if source_path.is_file():
                         shutil.copyfile(source_path, snapshot / name)
                 state["paused_batch"] = batch["batch_id"]
+                if queue:
+                    queue.set_batch_status(batch_id, "PENDING")
                 return pause_job(output, job, jobs, completed, checkpoint, state, log)
-            state["status"] = "interrupted"
-            save_json(checkpoint, state)
-            summarize_results(output, job, jobs, completed, state)
-            summarize_errors(job, jobs, completed, stopped_batch={
-                "batch_id": batch["batch_id"], "file_path": str(template),
-                "status": "BATCH_FAILED", "detail": f"Lô bị gián đoạn: {error}",
+            # Spec §6: lô lỗi không được giết cả job — lỗi tạm thời được xếp lại
+            # cuối pha (tối đa max_batch_retries lần); lỗi xác định hoặc hết lượt
+            # thử ⇒ đánh dấu FAILED và chuyển sang lô tiếp theo.
+            attempts = queue.batch_attempts(batch_id) if queue else 0
+            max_retries = getattr(options, "max_batch_retries", 2)
+            retryable = not isinstance(error, (FileNotFoundError, ValueError))
+            if retryable and attempts < max_retries:
+                if queue:
+                    queue.bump_attempt(batch_id, error)
+                log_event(log, f"Lô {batch_id} lỗi (lần {attempts + 1}/{max_retries + 1}), "
+                               f"xếp lại cuối pha: {type(error).__name__}: {error}")
+                queue_list.append((batch, template, directory, meta))
+                summarize_errors(job, jobs, completed,
+                                 stopped_batches=state.get("failed_details", ()))
+                continue
+            failed_ids.append(batch_id)
+            if queue:
+                queue.set_batch_status(batch_id, "FAILED", error=error)
+            state["failed_batches"] = failed_ids
+            state.setdefault("failed_details", []).append({
+                "batch_id": batch_id, "file_path": str(template),
+                "status": "BATCH_FAILED",
+                "detail": f"Lô FAILED sau {attempts + 1} lần thử: {error}",
             })
-            raise
-        completed.add(batch["batch_id"])
+            save_json(checkpoint, state)
+            summarize_errors(job, jobs, completed, stopped_batches=state["failed_details"])
+            if queue:
+                progress("queue", **queue.stats())
+            continue
+        completed.add(batch_id)
         state.pop("label_batch", None)
         state.pop("label_batch_calls", None)
-        state["completed_batches"].append(batch["batch_id"])
-        if state.get("paused_batch") == batch["batch_id"]:
+        state["completed_batches"].append(batch_id)
+        if state.get("paused_batch") == batch_id:
             state.pop("paused_batch")
         save_json(checkpoint, state)
+        if queue:
+            queue.set_batch_status(batch_id, "COMPLETED", completed=True)
+            progress("queue", **queue.stats())
         if options.proposed_labels or options.agents:
             (directory / "labels.input.jsonl").unlink(missing_ok=True)
         for part in batch_folders(directory):
@@ -425,7 +593,7 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                 for line in stream:
                     if line.strip():
                         emit_record("record_final", json.loads(line), path=filled)
-        summarize_errors(job, jobs, completed)
+        summarize_errors(job, jobs, completed, stopped_batches=state.get("failed_details", ()))
         if project:
             project_done[project] += 1
             project_files_saved[project] += matched
@@ -440,15 +608,18 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
     target = output / "output.jsonl" if test_mode else (output / "upload_ready" if layout else job / "output.jsonl")
     progress("export", path=str(target))
     summarize_results(output, job, jobs, completed, state)
-    summarize_errors(job, jobs, completed)
-    if layout and not test_mode and not (output / "upload_ready").is_dir():
-        args = ["--run", str(output), "--manifest", str(manifest)]
-        if options.processing_group:
-            args.extend(["--processing-group", options.processing_group])
-        run_command([sys.executable, "-m", "silver_transfer.export_silver_upload", *args], log, cwd=ENGINE)
+    summarize_errors(job, jobs, completed, stopped_batches=state.get("failed_details", ()))
+    if uploader:
+        (output / "upload_ready").mkdir(exist_ok=True)
     from core.processing.archive_retry import save_report
 
     save_report(output, job / "output.jsonl")
+    if failed_ids:
+        state["failed_batches"] = failed_ids
+        log_event(log, f"Hoàn tất kèm {len(failed_ids)} lô FAILED (chi tiết last_error trong "
+                       f"queue.sqlite): {', '.join(failed_ids[:10])}{'…' if len(failed_ids) > 10 else ''}")
+    if queue:
+        progress("queue", **queue.stats())
     state["status"] = "complete"
     save_json(checkpoint, state)
     log_event(log, f"Hoàn tất: {output}")
@@ -468,7 +639,7 @@ def pause_job(output, job, jobs, completed, checkpoint, state, log):
         vlm = snapshot / "silver_filled.vlm-paused.jsonl"
         partial = vlm if vlm.is_file() else snapshot / "silver_base.jsonl"
     summarize_results(output, job, jobs, completed, state, partial)
-    summarize_errors(job, jobs, completed)
+    summarize_errors(job, jobs, completed, stopped_batches=state.get("failed_details", ()))
     state["status"] = "paused"
     save_json(checkpoint, state)
     (output / PAUSE_REQUEST).unlink(missing_ok=True)
@@ -693,6 +864,11 @@ def restore_options(options):
     if options.semantic_review:
         options.semantic_model = settings["semantic_model"]
     options.similar_files = settings.get("similar_files", False)
+    options.no_priority_queue = settings.get("no_priority_queue", False)
+    options.defer_after_priority = settings.get("defer_after_priority", "P3")
+    options.max_batch_retries = settings.get("max_batch_retries", 2)
+    options.preflight_brackets = tuple(settings.get("preflight_brackets", (10, 50, 100)))
+    options.preflight_p5_pages = settings.get("preflight_p5_pages", 400)
 
 
 def main(argv=None):
@@ -753,7 +929,31 @@ def main(argv=None):
     parser.add_argument("--similar-files", action="store_true",
                         help="Tìm các file tương tự cùng folder (so khớp tất định tên "
                              "và đuôi file, không dùng model) và ghi vào trường similar_files.")
+    parser.add_argument("--no-priority-queue", action="store_true",
+                        help="Tắt hàng đợi ưu tiên: xử lý lô theo thứ tự manifest như trước "
+                             "và bỏ qua preflight ước lượng chi phí.")
+    parser.add_argument("--defer-after-priority", default="P3", choices=sorted(PRIORITY_RANK),
+                        help="Lô nặng hơn mức này bị hoãn sang pha sau (mặc định P3: "
+                             "P0–P3 trước, P4–P5 sau).")
+    parser.add_argument("--max-batch-retries", type=int, default=2,
+                        help="Số lần chạy lại tối đa của lô lỗi (retryable) trước khi "
+                             "đánh dấu FAILED và chuyển sang job tiếp theo (mặc định 2).")
+    parser.add_argument("--preflight-brackets", default="10,50,100",
+                        help="Ba ngưỡng trang scan cho P1/P2/P3/P4, phân tách dấu phẩy.")
+    parser.add_argument("--preflight-p5-pages", type=int, default=400,
+                        help="Ước lượng vượt số trang OCR này ⇒ P5 (cực nặng).")
     options = parser.parse_args(argv)
+    try:
+        brackets = tuple(int(part) for part in options.preflight_brackets.split(",") if part.strip())
+        if len(brackets) != 3 or list(brackets) != sorted(brackets) or min(brackets) < 1:
+            raise ValueError
+        options.preflight_brackets = brackets
+    except ValueError:
+        parser.error("--preflight-brackets phải là 3 số nguyên tăng dần, ví dụ 10,50,100")
+    if options.max_batch_retries < 0:
+        parser.error("--max-batch-retries phải từ 0 trở lên")
+    if options.preflight_p5_pages < 1:
+        parser.error("--preflight-p5-pages phải từ 1 trở lên")
     if options.agent_limit < 0:
         parser.error("--agent-limit phải từ 0 trở lên")
     if options.agents:

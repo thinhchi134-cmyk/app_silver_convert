@@ -91,7 +91,7 @@ def publish_errors(temp, report):
         report.unlink(missing_ok=True)
 
 
-def summarize_errors(output, jobs, completed, *, stopped_batch=None):
+def summarize_errors(output, jobs, completed, *, stopped_batch=None, stopped_batches=()):
     report = output / "errors.jsonl"
     temp = report.with_suffix(".tmp")
     with temp.open("wb") as dest:
@@ -102,8 +102,9 @@ def summarize_errors(output, jobs, completed, *, stopped_batch=None):
                     if source.is_file():
                         with source.open("rb") as stream:
                             shutil.copyfileobj(stream, dest)
-        if stopped_batch:
-            dest.write((json.dumps(stopped_batch, ensure_ascii=False) + "\n").encode("utf-8"))
+        entries = ([stopped_batch] if stopped_batch else []) + list(stopped_batches)
+        for entry in entries:
+            dest.write((json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8"))
     publish_errors(temp, report)
 
 

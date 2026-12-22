@@ -35,7 +35,7 @@ class ExportPage(Page):
         form.addRow("Thư mục ảnh CAD", self.cad_images_destination)
         self.export_ifc_elements = QCheckBox("Xuất tọa độ cấu kiện IFC")
         form.addRow(self.export_ifc_elements)
-        self.status = QLabel("Kết quả upload_ready sẽ xuất hiện sau khi job hoàn tất.")
+        self.status = QLabel("Thư mục upload_ready được cập nhật sau mỗi lô hoàn tất.")
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)

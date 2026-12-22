@@ -7,6 +7,13 @@ import re
 
 from .base_reader import chunk
 
+# Bộ lọc hybrid OCR cho trang PDF có text (xem _hybrid_images). Measurement
+# 22/12/2026 trên PDF dự án thật: 1648 raster placement trên 3 file Gantt
+# (đa số 2x2–5x5pt, không chứa chữ); sau lọc ≥12pt chỉ còn 2 vùng sống sót.
+HYBRID_MIN_SIDE_PT = 12.0
+HYBRID_MERGE_GAP_PT = 6.0
+HYBRID_MAX_CALLS_PER_PAGE = 40
+
 
 def read_xps(path, ext, ocr):
     return read(path, ext, ocr, filetype="xps")
@@ -56,6 +63,30 @@ def _text_issues(text: str, fonts: list[dict]) -> list[str]:
     return issues
 
 
+def _clean_webdings_icon(page, text, strict):
+    """Only ignore a single icon confirmed at the same position in both modes."""
+    import pymupdf
+
+    controls = [c for c in text if unicodedata.category(c) == "Cc" and c not in "\t\n\r\f"]
+    if (len(controls) != 1 or strict.count("�") != 1 or "�" in text
+            or not any(c.isalpha() for c in text)):
+        return text
+
+    def locate(flags, char):
+        for block in page.get_text("dict", flags=flags).get("blocks", ()):
+            for line in block.get("lines", ()):
+                for span in line["spans"]:
+                    if (span["font"].split("+")[-1].casefold() == "webdings"
+                            and span["text"].strip() == char):
+                        return span["bbox"]
+        return None
+
+    box = locate(pymupdf.TEXTFLAGS_TEXT, controls[0])
+    if box and box == locate(0, "�"):
+        return text.replace(controls[0], " ")
+    return text
+
+
 def _ocr_candidate(ocr, page, page_number: int, embedded_text: str, fonts: list[dict]):
     if ocr is None:
         return None, None
@@ -64,7 +95,21 @@ def _ocr_candidate(ocr, page, page_number: int, embedded_text: str, fonts: list[
     method = "ocr_fallback_legacy_font" if embedded_text else "ocr_scan"
     retry = getattr(ocr, "pdf_image_retry", None)
     large_scan = retry and not embedded_text and max(page.rect.width,page.rect.height)>2600
-    for read in ((retry, ocr.pdf_page) if large_scan else (ocr.pdf_page, retry)):
+    import os
+    scan = (not embedded_text and getattr(getattr(ocr, "flags", None), "enabled", False) is True
+            and max(page.rect.width, page.rect.height) <= 1400
+            and page.rect.width * page.rect.height * 16 <= 20_000_000)
+    if scan and os.getenv("SILVER_AERO_SCAN_FAST") == "1":
+        from .pdf_document import supplement_scan
+        try:
+            results = supplement_scan(page, [], ocr, fast=True) or []
+            if results:
+                method = "ocr_scan_fast"
+        except Exception as exc:
+            import warnings
+            warnings.warn(f"Fast scan failed, retrying AERO: {exc}", RuntimeWarning)
+    readers = (retry, ocr.pdf_page) if large_scan else (ocr.pdf_page, retry)
+    for read in (() if results else readers):
         if read is None:
             continue
         try:
@@ -79,6 +124,16 @@ def _ocr_candidate(ocr, page, page_number: int, embedded_text: str, fonts: list[
                 method = "ocr_image_retry"
         if sum(c.isalpha() for z in results for c in z["content"]) >= 24:
             break
+    if scan and page.rect.width <= page.rect.height and method != "ocr_scan_fast":
+        from .pdf_document import supplement_scan
+        try:
+            document = supplement_scan(page, results, ocr)
+            if document:
+                results = document
+                method = "ocr_scan_document"
+        except Exception as exc:
+            import warnings
+            warnings.warn(f"Document OCR failed, keeping original rows: {exc}", RuntimeWarning)
     if not results:
         return None, failure
     results.sort(key=lambda item: (
@@ -137,23 +192,71 @@ def _merge_native(page, recovered, candidates):
     return native + supplement
 
 
+def _merge_nearby(rects, gap):
+    """Single-linkage (union-find): gộp các rect gần nhau vào chung bounding box."""
+    import pymupdf
+
+    parent = list(range(len(rects)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    expanded = [pymupdf.Rect(r.x0 - gap, r.y0 - gap, r.x1 + gap, r.y1 + gap) for r in rects]
+    for i in range(len(rects)):
+        for j in range(i + 1, len(rects)):
+            if expanded[i].intersects(expanded[j]):
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[rj] = ri
+    groups = {}
+    for i, rect in enumerate(rects):
+        groups.setdefault(find(i), []).append(rect)
+    merged = []
+    for group in groups.values():
+        box = pymupdf.Rect(group[0])
+        for rect in group[1:]:
+            box |= rect
+        merged.append(box)
+    return merged
+
+
 def _hybrid_images(page, read_region, errors):
-    """Supplement native text with OCR from visible raster placements only."""
+    """Supplement native text with OCR from visible raster placements only.
+
+    Mỗi placement là một call OCR/VLM — PDF Gantt chart thật từng nhét
+    500–700 mảnh raster li ti mỗi file, nuông cả lô hàng giờ cho đúng 1 kết
+    quả (measurement 22/12/2026). Lọc mảnh không thể chứa chữ, gộp mảnh gần
+    nhau thành một vùng, và cap số call mỗi trang (ưu tiên vùng to nhất).
+    """
     import pymupdf
     from core.ocr.ocr_router import PDF_SCALE, overlaps
 
     rotation = page.rotation_matrix
-    clips = {}
+    rects = []
+    seen = set()
     for info in page.get_image_info():
         rect = (pymupdf.Rect(info["bbox"]) * rotation) & page.rect
-        if not rect.is_empty and not rect.is_infinite:
-            clips[tuple(rect)] = rect
-    if not clips:
+        if rect.is_empty or rect.is_infinite:
+            continue
+        if min(rect.width, rect.height) < HYBRID_MIN_SIDE_PT:
+            continue
+        key = tuple(rect)
+        if key not in seen:
+            seen.add(key)
+            rects.append(rect)
+    if not rects:
         return []
+    clips = _merge_nearby(rects, HYBRID_MERGE_GAP_PT)
+    if len(clips) > HYBRID_MAX_CALLS_PER_PAGE:
+        clips.sort(key=lambda rect: -rect.get_area())
+        clips = clips[:HYBRID_MAX_CALLS_PER_PAGE]
     native = [(pymupdf.Rect(w[:4]) * rotation) * PDF_SCALE
               for w in page.get_text("words") if w[4].strip()]
     candidates = []
-    for clip in clips.values():
+    for clip in clips:
         try:
             rows = read_region(page, clip)
         except Exception as exc:
@@ -211,8 +314,17 @@ def read(path, ext, ocr, *, filetype=None):
             text = page.get_text("text")
             fonts = _font_inventory(doc, page)
             issues = _text_issues(text, fonts)
+            ignored_icon = False
             if text.strip() and filetype is None:
-                if "�" in page.get_text("text",flags=0) and "replacement_character" not in issues:
+                strict = page.get_text("text", flags=0)
+                if "control_characters" in issues and any(
+                        f["name"].casefold() == "webdings" for f in fonts):
+                    cleaned = _clean_webdings_icon(page, text, strict)
+                    if cleaned != text:
+                        ignored_icon = True
+                        text = cleaned
+                        issues = _text_issues(text, fonts)
+                if not ignored_icon and "�" in strict and "replacement_character" not in issues:
                     issues.append("missing_unicode_map")
                 if page.get_images() and len(text)<20000:
                     trace = page.get_texttrace()
@@ -278,6 +390,8 @@ def read(path, ext, ocr, *, filetype=None):
                         "pdf_font_info": fonts,
                         "pdf_text_issues": issues,
                     }
+                    if ignored_icon:
+                        provenance["pdf_ignored_webdings_icon"] = True
                     if len(legacy_encodings) == 1 and all(f["legacy_encoding"] for f in fonts) and not any(
                         issue in issues for issue in ("control_characters", "replacement_character")
                     ):

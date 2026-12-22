@@ -101,10 +101,12 @@ def run(argv):
         merge(base, silver, sources)
 
     if os.environ.get("SILVER_AERO_ENABLED") == "1":
-        from core.processing.ocr_review import filter_aero_filled
+        from core.processing.ocr_review import filter_aero_filled, export_aero_search
         if base == silver:
             from shutil import copyfile
             copyfile(silver, out / "silver_base.jsonl")
+        if not args.defer_handoff and (args.index or args.ocr):
+            export_aero_search(out / "silver_base.jsonl")
         filter_aero_filled(silver)
 
     from core.processing.text_correction import clean_silver

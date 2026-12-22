@@ -195,6 +195,7 @@ def export_aero_search(base):
                         continue
                     out.write(json.dumps({
                         "document_id": row.get("document_id"),
+                        "version_id": row.get("version_id"),
                         "region_id": str(aero.get("region")
                                          or aero.get("evidence_ref")
                                          or f"line:{i}"),

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path, PureWindowsPath
 import re
-import shutil
+import filecmp
 from tempfile import TemporaryDirectory
 from .jsonl_exporter import read_rows
 from core.processing.image_outputs import batch_lines
@@ -94,18 +94,43 @@ def append_parquet(record, entry, folder):
         raise ValueError(f"Parquet row inventory mismatch: {path}")
 
 # Kiểm tra manifest và xuất JSONL theo dự án, thời điểm tải lên và loại tệp.
-def export(root, manifest, selected_group=None):
+def _write_upload(source, target):
+    """Keep the document envelope, but publish one text field per OCR chunk."""
+    with target.open("x", encoding="utf-8", newline="\n") as stream:
+        for row in read_rows(source):
+            row["chunks"] = [
+                {"content": c["content"]} if (c.get("provenance") or {}).get("stage") == "ocr"
+                else c for c in row["chunks"]
+            ]
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+class IncrementalExport:
+    """Replay completed batches in job order on resume; never append to a published file."""
+    def __init__(self, root, limit):
+        self.root = root
+        self.limit = limit
+        self.seen = set()
+        self.numbers = Counter()
+        self.owners = {}
+
+    def publish(self, batch):
+        manifest = {"layout_version": 2, "batch_size_limit": self.limit, "batches": [batch]}
+        return export(self.root, manifest, session=self)
+
+
+def export(root, manifest, selected_group=None, *, session=None):
     if manifest.get("layout_version") != 2:
         raise ValueError("Upload export requires a project/upload-time manifest (layout_version 2).")
     limit = manifest["batch_size_limit"]
     if type(limit) is not int or not 1 <= limit <= 5000:
         raise ValueError("Invalid batch size.")
     ready = root / "upload_ready"
-    if ready.exists():
+    if session is None and ready.exists():
         raise FileExistsError(ready)
     skipped = set()
     skipped_report = root / "skipped_batches.json"
-    if skipped_report.is_file():
+    if session is None and skipped_report.is_file():
         skipped = set(json.loads(skipped_report.read_text(encoding="utf-8")).get("batch_ids", []))
     selected = [batch for batch in manifest["batches"]
                 if batch["batch_id"] not in skipped
@@ -113,10 +138,12 @@ def export(root, manifest, selected_group=None):
     expected = {identity(record) for batch in selected for record in batch["records"]}
     if (selected and not expected) or len(expected) != sum(batch["record_count"] for batch in selected):
         raise ValueError("Missing or duplicate document versions in manifest.")
+    if session and not session.seen.isdisjoint(expected):
+        raise ValueError("Duplicate document version across batches.")
     seen = set()
     counts = Counter()
     files = {}
-    upload_folder_owners = {}
+    upload_folder_owners = session.owners if session else {}
     with TemporaryDirectory(prefix=".silver-export-", dir=root) as staging:
         staged = Path(staging)
         for batch in selected:
@@ -176,6 +203,8 @@ def export(root, manifest, selected_group=None):
                 group = f"{kind}_{daytime}"
                 group_key = project, group
                 number = counts[group_key] // limit + 1
+                if session:
+                    number += session.numbers[group_key]
                 target = Path(project) / group / f"{project}_{group}_chunks{number}_silverfill.jsonl"
                 path = staged / target
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -197,15 +226,28 @@ def export(root, manifest, selected_group=None):
             raise ValueError("Duplicate paths in the upload directory.")
         staged_ready = staged / "upload_ready"
         staged_ready.mkdir()
+        pending = []
         for path in sorted(files):
-            if (root / path).exists():
-                raise FileExistsError(root / path)
             upload_path = staged_ready / files[path]
             upload_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(staged / path, upload_path)
-        for path in sorted(files):
-            (root / path).parent.mkdir(parents=True, exist_ok=True)
-            (staged / path).rename(root / path)
+            _write_upload(staged / path, upload_path)
+            for src, dst in ((staged / path, root / path), (upload_path, ready / files[path])):
+                if not dst.resolve().is_relative_to(root.resolve()):
+                    raise ValueError(f"Export path escapes output directory: {dst}")
+                if dst.exists():
+                    if session and filecmp.cmp(src, dst, shallow=False):
+                        continue
+                    raise FileExistsError(f"Conflicting export: {dst}")
+                if session or src != upload_path:
+                    pending.append((src, dst))
+        for src, dst in pending:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src.rename(dst)
+        if session:
+            session.seen.update(seen)
+            for key, count in counts.items():
+                session.numbers[key] += (count + limit - 1) // limit
+            return len(files)
         staged_ready.rename(ready)
     print(f"Upload ready: {len(files)} JSONL files, {len(seen)} records at {ready}")
 

@@ -5,6 +5,24 @@ from core.readers.pdf_reader import _ocr_candidate, _merge_native
 
 
 class PdfRecovery(unittest.TestCase):
+    def test_ignore_only_isolated_webdings_at_matching_position(self):
+        from core.readers.pdf_reader import _clean_webdings_icon
+
+        def spans(font, text, x=10):
+            span = dict(font=font, text=text, bbox=(x, 2, 20, 12))
+            return {"blocks": [{"lines": [{"spans": [span]}]}]}
+
+        raw = "\x01 Message"
+        strict = "� Message"
+        page = Mock()
+        icon = spans("ABC+Webdings", "\x01")
+        page.get_text.side_effect = [icon, spans("ABC+Webdings", "�")]
+        self.assertEqual(_clean_webdings_icon(page, raw, strict), "  Message")
+        for mismatch in [spans("Arial", "�"), spans("Webdings", "�", 11)]:
+            page.get_text.side_effect = [icon, mismatch]
+            self.assertEqual(_clean_webdings_icon(page, raw, strict), raw)
+        self.assertEqual(_clean_webdings_icon(page, raw, strict + "�"), raw)
+
     def test_hybrid_keeps_native_and_other_images_after_failure(self):
         import pymupdf
         from tempfile import TemporaryDirectory

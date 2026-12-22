@@ -20,6 +20,9 @@ class ProgressPanel(QWidget):
         self.project_start = 0
         self.count = QLabel()
         self.count.setObjectName("progressCount")
+        self.queue = QLabel()
+        self.queue.setTextFormat(Qt.TextFormat.PlainText)
+        self.queue.setWordWrap(True)
         self.project = QLabel()
         self.project.setTextFormat(Qt.TextFormat.PlainText)
         self.project.setWordWrap(True)
@@ -43,6 +46,7 @@ class ProgressPanel(QWidget):
         layout.addWidget(self.status)
         layout.addWidget(self.count)
         layout.addWidget(self.bar)
+        layout.addWidget(self.queue)
         layout.addWidget(self.project)
         layout.addWidget(self.folder)
         layout.addWidget(self.destination)
@@ -66,6 +70,7 @@ class ProgressPanel(QWidget):
     def start(self):
         self.total = self.done = 0
         self.count.clear()
+        self.queue.clear()
         self.project.clear()
         self.project_state = None
         self.saved_jsonl.clear()
@@ -91,6 +96,21 @@ class ProgressPanel(QWidget):
             project = data.get("project")
             self.folder.setText(f"Dự án: {project}" if project else "")
             self.current.setText("Đang chuẩn bị bộ đọc…")
+        elif event == "queue":
+            self.queue.setText(
+                f"Hàng đợi ưu tiên · Tổng {data.get('total_files', 0):,} tệp · "
+                f"Hoàn tất {data.get('COMPLETED', 0):,} · Đang xử lý {data.get('PROCESSING', 0):,} · "
+                f"Chờ {data.get('PENDING', 0):,} · Hoãn {data.get('DEFERRED', 0):,} · "
+                f"Lỗi {data.get('FAILED', 0):,}"
+            )
+        elif event == "batch_processing":
+            phase = " · pha hoãn (nặng)" if data.get("phase") == "defer" else ""
+            priority = data.get("priority") or "?"
+            cost = data.get("estimated_cost") or 0
+            self.current.setText(
+                f"Đang xử lý lô {data.get('batch')} · Priority {priority} · "
+                f"Chi phí ước lượng {cost}{phase}"
+            )
         elif event == "project":
             self.project_state = data
             self.project_start = self.done

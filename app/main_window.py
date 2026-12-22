@@ -126,6 +126,11 @@ class MainWindow(QMainWindow):
         self.worker.resume(python.resolve(), output)
 
     def update_pause_control(self, event):
+        if event.get("event") == "batch_exported":
+            self.export_page.output = Path(event["path"]).parent
+            self.export_page.open_button.setEnabled(True)
+            self.export_page.status.setText(f"Đã xuất các lô hoàn tất vào {event['path']}")
+            return
         if event.get("event") == "job":
             self.processing_page.pause_button.setEnabled(True)
             self.processing_page.file_pause_button.setEnabled(True)

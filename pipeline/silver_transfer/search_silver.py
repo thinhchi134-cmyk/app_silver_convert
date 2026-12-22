@@ -167,14 +167,20 @@ def main_build(args):
     # riêng để xếp hạng (verified cao hơn khi mức khớp tương đương).
     if args.aero_search and args.aero_search.is_file():
         assets_by_id = {r[0]: r for r in conn.execute(
-            'SELECT asset_id, document_id, file_name, title FROM assets')}
-        doc_to_asset = {r[1]: r[0] for r in assets_by_id.values()}
+            "SELECT asset_id, document_id, file_name, title FROM assets WHERE status != 'HASH_MISMATCH'")}
+        doc_to_asset = {}
+        for aid, doc, _, _ in assets_by_id.values():
+            doc_to_asset[doc] = aid if doc not in doc_to_asset else None
+        conn.execute("CREATE INDEX IF NOT EXISTS chunks_asset_page ON chunks(asset_id, page_number)")
         with args.aero_search.open('r', encoding='utf-8-sig') as fh:
             for line_no, line in enumerate(fh, 1):
                 if not line.strip():
                     continue
                 e = json.loads(line)
-                asset_id = doc_to_asset.get(str(e.get('document_id') or ''))
+                doc = str(e.get('document_id') or '')
+                asset_id = e.get('version_id') or doc_to_asset.get(doc)
+                if asset_id not in assets_by_id or assets_by_id[asset_id][1] != doc:
+                    asset_id = None
                 state = str(e.get('state') or 'verified')
                 if not asset_id or state not in ('verified', 'searchable'):
                     totals['aero_unmatched' if not asset_id else
@@ -183,6 +189,10 @@ def main_build(args):
                 _aid, _doc, file_name, title = assets_by_id[asset_id]
                 content = str(e.get('content') or '')[:args.max_chars]
                 if not content:
+                    continue
+                if state == 'verified' and conn.execute(
+                        "SELECT 1 FROM chunks WHERE asset_id=? AND page_number IS ? AND content=? LIMIT 1",
+                        (asset_id, e.get('page_number'), content)).fetchone():
                     continue
                 ck = f'{asset_id}:aero:{line_no}'
                 conn.execute('INSERT INTO chunks VALUES (?,?,?,?,?)',
