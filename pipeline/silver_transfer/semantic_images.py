@@ -18,7 +18,7 @@ from .search_silver import (DEFAULT_MODEL, IMAGE_EXT, device_choice, image_featu
 
 from .caption_profiles import priority_fields
 from .construction_phase import render_caption
-from .image_context import attach, clean, combine, read_metadata
+from .image_context import attach, caption_hints, clean, combine, read_metadata
 from .image_observations import RENDERER, describe
 
 TEXT_MODEL = "intfloat/multilingual-e5-small"
@@ -130,6 +130,13 @@ def caption_tools(row):
     return tools
 
 
+def describe_with_context(row, image, path, root, metadata, model, reviewer):
+    attach(row, path, root, metadata)
+    metadata_needs_review = row.get("requires_review", False)
+    row.update(describe(image, model, reviewer, context_hints=caption_hints(row, path)))
+    row["requires_review"] |= metadata_needs_review
+
+
 def fill_image(record, path, root, enc):
     """Fill the Silver envelope while retaining the original manifest identity."""
     from .image_context import key
@@ -137,8 +144,7 @@ def fill_image(record, path, root, enc):
     image, info = inspect_image(path)
     rel = path.relative_to(root).as_posix()
     row = dict(info, source_path=rel, file_name=path.name, provenance={}, models=[model])
-    row.update(describe(image, model, "qwen3.5:9b"))
-    attach(row, path, root, {key(rel): record})
+    describe_with_context(row, image, path, root, {key(rel): record}, model, "qwen3.5:9b")
     rank_caption(row, enc, enc.visual(image))
     combine(row, model)
     record.update(description=row["description"], tools=caption_tools(row),
@@ -221,8 +227,8 @@ def build(args, enc):
                 row["similar_to"] = next((ref for code, ref in fingerprints.items()
                                           if (code ^ fingerprint).bit_count() <= 4), None)
                 row["provenance"] = dict(description=RENDERER, detail="vlm", source_path="filesystem")
-                row.update(describe(image, args.model, None if args.reviewer == "off" else args.reviewer))
-                attach(row, path, root, metadata)
+                describe_with_context(row, image, path, root, metadata, args.model,
+                                      None if args.reviewer == "off" else args.reviewer)
                 if args.metadata and not row["metadata_matched"]:
                     row["requires_review"] = True
                 visual = enc.visual(image)

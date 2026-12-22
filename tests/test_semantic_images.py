@@ -24,6 +24,26 @@ def sample():
     return obs.prepare(dict(category="other", observations=[fact()]))
 
 
+class CaptionHintTests(unittest.TestCase):
+    def test_raw_folder_hints_only_reach_first_visual_read(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Viet Capital Center" / "raw"
+            root.mkdir(parents=True)
+            path = root / "1.jpg"
+            path.touch()
+            row = dict(source_path=path.name, file_name=path.name, provenance={})
+            metadata = {"1.jpg": {"floor": "Tang-03", "captured_at": "invalid"}}
+            with patch.object(obs, "request", return_value={
+                    "category": "other", "observations": [fact()]}) as request:
+                app.describe_with_context(row, object(), path, root, metadata, "4b", None)
+            prompt = request.call_args_list[0].args[2]
+            hints = json.loads(prompt.splitlines()[-1])
+            self.assertEqual(hints, {"folders": ["Viet Capital Center"], "floor": "Tang-03"})
+            for call in request.call_args_list[1:]:
+                self.assertNotIn("Tang-03", call.args[2])
+            self.assertTrue(row["requires_review"])
+
+
 class Fake:
     vision = ()
     device = "cpu"

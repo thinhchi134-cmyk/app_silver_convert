@@ -92,6 +92,24 @@ def attach(row, path, root, index):
         sources[name] = "manifest"
 
 
+def caption_hints(row, path):
+    generic = {"raw", "input", "images", "photos", "03_projects"}
+    parts = PurePosixPath(row["folder_path"]).parts
+    if parts and parts[0].casefold() == "raw":
+        # A selected raw folder often sits directly inside the project folder.
+        project_folder = path.parents[len(parts)].name
+        parts = (project_folder, *parts)
+    folders = [part for part in parts if part and part.casefold() not in generic]
+    hints = {name: row[name] for name in
+             ("project_name", "project_code", "work_item", "zone", "floor", "parent_document")
+             if row.get(name)}
+    if folders:
+        hints["folders"] = folders
+    if not path.stem.isdecimal():
+        hints["file_stem"] = path.stem
+    return hints
+
+
 def choose_lead(model, context, sentences):
     import requests
     prompt = """Chọn câu quan sát hữu ích nhất cho tìm kiếm theo ngữ cảnh tệp.
