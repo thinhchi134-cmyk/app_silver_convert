@@ -515,6 +515,7 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
             "--proofread-limit", str(remaining),
         ])
     if group in OCR_GROUPS:
+        bundled = os.environ.get("SILVER_BUNDLED_RUNTIME") == "1"
         # PaddleOCR đã gỡ khỏi app (21/12/2026): legacy chỉ còn Tesseract;
         # ảnh/PDF đọc bằng AERO (detector VLM grounding) hoặc metadata-only.
         if tesseract:
