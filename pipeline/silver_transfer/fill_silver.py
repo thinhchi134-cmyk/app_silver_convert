@@ -63,9 +63,19 @@ def main(argv=None):
     ap.add_argument("--reuse-base", type=Path, help=argparse.SUPPRESS)
     ap.add_argument('--oda-path', type=Path, help='ODA File Converter for DWG members inside archives')
     ap.add_argument('--archive-temp-dir', type=Path, help='Parent directory for temporary archive extraction')
+    ap.add_argument("--image-captions", action="store_true")
     add_arguments(ap)
+    ap.set_defaults(ocr=None)
     args=ap.parse_args(argv)
+    if not args.image_captions and args.ocr is None:
+        args.ocr = "tesseract"
     validate_arguments(ap, args)
+    if args.image_captions:
+        if args.ocr:
+            ap.error("Cannot combine image captions and OCR")
+        from .semantic_images import Encoders, fill_image, RENDERER
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        encoder = Encoders("auto")
     root=args.raw_root.resolve(); tmpl=args.template.resolve(); out=args.output.resolve()
     if not root.is_dir() or not tmpl.is_file(): ap.error('raw-root must be a folder and template must exist')
     if out == tmpl: ap.error('Refusing to overwrite template')
@@ -89,6 +99,8 @@ def main(argv=None):
     out.parent.mkdir(parents=True,exist_ok=True)
     counts=Counter(); example=[]
     profile = VERSION + '|metadata-and-text|no-caption'
+    if args.image_captions:
+        profile = VERSION + "|" + RENDERER
     if ocr:
         profile += f'|ocr={args.ocr}|device={args.ocr_device}|confidence={args.ocr_min_confidence}'
     cfg=hashlib.sha256(profile.encode()).hexdigest()
@@ -102,6 +114,8 @@ def main(argv=None):
                     print('SILVER_PROGRESS {"event":"file_done"}', flush=True)
                 continue
             previous = saved.get((r["document_id"], r["version_id"]))
+            if args.image_captions and previous and (previous.get("tools") or {}).get("description") != RENDERER:
+                previous = None
             if previous is not None:
                 dest.write(json.dumps(previous, ensure_ascii=False) + "\n")
                 counts[previous["status"]] += 1
@@ -142,6 +156,10 @@ def main(argv=None):
                     if args.verify_hash and re.fullmatch(r'[a-fA-F0-9]{64}', expected) and source_hash(p) != expected.lower():
                         status='HASH_MISMATCH'
                         detail='Raw file SHA256 does not match template. Skipped extraction to avoid mixing versions.'
+                    elif args.image_captions:
+                        fill_image(r, p, root, encoder)
+                        status = "SUCCESS"
+                        detail = "Mô tả ảnh cần xem lại." if r["requires_review"] else "Mô tả ảnh."
                     elif (extension := detect_extension(p)) not in SUPPORTED and not (
                         (ocr and extension == '.jfif') or (extension == '.dwg' and extension != p.suffix.casefold())
                     ):

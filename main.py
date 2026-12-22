@@ -18,6 +18,8 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     window = MainWindow()
+    if "--images" in sys.argv:
+        window.show_page(window.pages.indexOf(window.image_page))
     window.show()
     return app.exec()
 

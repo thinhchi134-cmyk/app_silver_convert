@@ -9,6 +9,7 @@ import sys
 
 # những file có trong luồn xử lý `run` của Silver Transfer. Mỗi lệnh con được ánh xạ tới một mô-đun Python và một mô tả ngắn gọn.
 COMMANDS = {
+    "images": ("semantic_images", "Describe, embed and search images without OCR"),
     "fill": ("fill_silver", "Fill a Silver JSONL template from raw files"),
     "finalize": ("silver_finalize", "Audit Silver and export tables to Parquet"),
     "index": ("search_silver", "Build or query keyword and image indexes"),

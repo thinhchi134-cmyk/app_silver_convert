@@ -24,6 +24,9 @@ def identity(row):
 #hàm để xác định loại tệp dựa trên thông tin trong bản ghi và nhóm xử lý. Nó kiểm tra các điều kiện khác nhau để phân loại tệp thành các loại như "anh_ocr", "excel", "van_ban", hoặc dựa trên phần mở rộng tệp.
 def file_kind(record, route):
     if route == "anh-ocr":
+        if any((c.get("provenance") or {}).get("stage") == "image_caption"
+               for c in record["chunks"]):
+            return "anh_mo_ta"
         if any((chunk.get("provenance") or {}).get("stage") == "ocr"
                and chunk.get("content", "").strip() for chunk in record["chunks"]):
             return "anh_ocr"

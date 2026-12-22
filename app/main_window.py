@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from app.pages.image_page import ImagePage
 from app.pages.export_page import ExportPage
 from app.pages.input_page import InputPage
 from app.pages.processing_page import ProcessingPage
@@ -76,6 +77,7 @@ class MainWindow(QMainWindow):
         self.worker.process.started.connect(lambda: self.processing_page.abort_button.setEnabled(True))
         self.worker.abort_failed.connect(self.abort_failed)
 
+        self.image_page = ImagePage(ROOT, self.input_page.python.text)
         self.tabs = []
         self.pages = QStackedWidget()
         for index, (name, page) in enumerate((
@@ -83,6 +85,7 @@ class MainWindow(QMainWindow):
             ("Đầu vào", self.input_page),
             ("Xử lý", self.processing_page),
             ("Xuất kết quả", self.export_page),
+            ("Mô tả ảnh", self.image_page),
         )):
             button = QPushButton(f"{index + 1:02}   {name}")
             button.setObjectName("step")
@@ -335,6 +338,11 @@ class MainWindow(QMainWindow):
         self.export_page.update_result("Job chưa khởi động. Xem nhật ký ở trang Xử lý.")
 
     def closeEvent(self, event):
+        if self.image_page.running:
+            self.show_page(4)
+            self.image_page.status.setText("Dừng xử lý ảnh hoặc chờ hoàn tất trước khi đóng.")
+            event.ignore()
+            return
         if self.worker.running:
             self.processing_page.progress.update_status("Có thể đóng cửa sổ sau khi job kết thúc.", running=True)
             event.ignore()

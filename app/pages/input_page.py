@@ -42,9 +42,9 @@ class InputPage(Page):
         self.archive_temp_dir.setToolTip("Các file giải nén được dọn sau khi xử lý archive.")
         self.tesseract = FileBrowser("Tự tìm nếu bỏ trống · dùng cho PDF scan", file_filter="Ứng dụng (*.exe)")
         self.tesseract_languages = QLineEdit("vie+eng")
-        self.vlm = QCheckBox("Sửa lỗi chữ nghi vấn và đánh giá OCR / mô tả ảnh bằng Ollama")
+        self.vlm = QCheckBox("Sửa lỗi chữ nghi vấn bằng Ollama")
         self.vlm_mode = QComboBox()
-        self.vlm_mode.addItem("Tối đa 30 lượt AI cho sửa chữ và ảnh", 30)
+        self.vlm_mode.addItem("Tối đa 30 lượt AI cho sửa chữ", 30)
         self.vlm_mode.addItem("Không giới hạn lượt AI", 0)
         self.vlm_mode.setEnabled(False)
         self.vlm.toggled.connect(self.vlm_mode.setEnabled)
@@ -52,14 +52,14 @@ class InputPage(Page):
         self.vlm_model.setPlaceholderText("Mặc định qwen3.5:4b · hoặc nhập tên model local")
         self.vlm_model.setEnabled(False)
         self.vlm.toggled.connect(self.vlm_model.setEnabled)
-        self.llm_fix = QCheckBox("LLM gán dấu & tìm chữ khuyết cho chữ OCR của ảnh")
+        self.llm_fix = QCheckBox("LLM gán dấu & tìm chữ khuyết cho chữ OCR tài liệu")
         self.llm_fix.setToolTip("Chạy hai lượt LLM sau OCR: gán dấu tiếng Việt và bù chữ thiếu. "
                                 "Chữ có bằng chứng mâu thuẫn được giữ nguyên và gắn cờ xem lại.")
         self.llm_model = QLineEdit()
         self.llm_model.setPlaceholderText("Mặc định qwen3.5:4b · hoặc nhập tên model local")
         self.llm_model.setEnabled(False)
         self.llm_fix.toggled.connect(self.llm_model.setEnabled)
-        self.aero = QCheckBox("OCR engine AERO (thử nghiệm) — đọc ảnh và PDF bằng pipeline V2")
+        self.aero = QCheckBox("OCR engine AERO (thử nghiệm) — đọc tài liệu PDF bằng pipeline V2")
         self.aero.setToolTip("AERO tự dùng VietOCR cho tiếng Việt và Tesseract cho chữ khác khi có model. "
                              "PDF vẫn ưu tiên chữ có sẵn. Lỗi OCR sẽ tự fallback về legacy. "
                              "Tắt (mặc định) = legacy Tesseract/VietOCR.")
@@ -159,7 +159,8 @@ class InputPage(Page):
         if os.environ.get("SILVER_BUNDLED_RUNTIME") != "1":
             form.addRow("OCR engine AERO", self.aero)
         section("AI và tùy chọn bổ sung")
-        form.addRow("AI mô tả ảnh", self.vlm)
+        form.addRow("Ảnh độc lập", QLabel("Tự động tạo mô tả bằng Qwen và SigLIP2 • Không OCR"))
+        form.addRow("AI sửa chữ", self.vlm)
         form.addRow("Model Ollama", self.vlm_model)
         form.addRow("Ngân sách AI", self.vlm_mode)
         form.addRow("LLM sửa dấu OCR", self.llm_fix)

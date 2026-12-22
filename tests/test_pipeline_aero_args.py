@@ -32,7 +32,7 @@ def _options(**over):
 
 
 class ProcessBatchAeroArgsTests(unittest.TestCase):
-    def _run(self, env=None):
+    def _run(self, env=None, group="pdf"):
         """Chạy process_batch một lô; trả về (argv, SILVER_AERO_ENABLED, bundled_env)."""
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -42,12 +42,15 @@ class ProcessBatchAeroArgsTests(unittest.TestCase):
 
             def fake_run_command(argv, log, cwd=None):
                 calls.append(argv)
+                if "--image-captions" in argv:
+                    Path(argv[argv.index("--output") + 1]).write_text("", encoding="utf8")
+                    return
                 directory.mkdir(parents=True, exist_ok=True)
                 filled.write_text("", encoding="utf-8")
                 (directory / "text_correction_usage.json").write_text(
                     json.dumps({"calls": 0}), encoding="utf-8")
 
-            batch = {"batch_id": "b1", "processing_group": "anh-ocr",
+            batch = {"batch_id": "b1", "processing_group": group,
                      "project": "p", "record_count": 1}
             observed = {}
             with mock.patch.object(pipeline, "run_command", fake_run_command), \
@@ -62,6 +65,12 @@ class ProcessBatchAeroArgsTests(unittest.TestCase):
                     io.StringIO(), 30, pause_file=root / "pause")
                 observed["aero_env"] = os.environ.get("SILVER_AERO_ENABLED")
             return calls[0], observed["aero_env"]
+
+    def test_image_batch_uses_caption_even_with_aero(self):
+        argv, aero_env = self._run(group="anh-ocr")
+        self.assertIn("--image-captions", argv)
+        self.assertNotIn("--ocr", argv)
+        self.assertIsNone(aero_env)
 
     def test_aero_on_sets_env_and_legacy_is_tesseract_only(self):
         argv, aero_env = self._run()
@@ -82,7 +91,7 @@ class ProcessBatchAeroArgsTests(unittest.TestCase):
                 (directory / "text_correction_usage.json").write_text(
                     json.dumps({"calls": 0}), encoding="utf-8")
 
-            batch = {"batch_id": "b1", "processing_group": "anh-ocr",
+            batch = {"batch_id": "b1", "processing_group": "pdf",
                      "project": "p", "record_count": 1}
             with mock.patch.object(pipeline, "run_command", fake_run_command), \
                  mock.patch.dict(os.environ, {}, clear=False):

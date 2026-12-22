@@ -30,14 +30,14 @@ from core.processing.job_queue import JobQueue, job_id_for, plan_order
 from core.processing.record_progress import emit_record
 from core.processing.source_protection import guard_destination, verify_source
 from core.processing.proposed_labels import label_batch, write_report
-from core.processing.image_outputs import MARKER, batch_folders, split_images
+from core.processing.image_outputs import MARKER, batch_folders
 from core.ocr.tesseract_engine import TesseractReader, find_tesseract
 
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = ROOT / "pipeline"
 DATA = ROOT / "data"
-OCR_GROUPS = {"anh-ocr", "pdf", "xps", "archive"}
+OCR_GROUPS = {"pdf", "xps", "archive"}
 
 
 def progress(event, **fields):
@@ -150,16 +150,6 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         saved = state["settings"].get("tesseract")
         if not tesseract and saved:
             tesseract = Path(saved).resolve(strict=True)
-    elif not tesseract:
-        detected = find_tesseract()
-        if detected:
-            try:
-                TesseractReader(detected, options.tesseract_languages)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                log_event(log, f"Tesseract tự dò chưa dùng được, tiếp tục bằng PaddleOCR: {error}")
-            else:
-                tesseract = detected
-                log_event(log, f"Tesseract tự dò: {tesseract}")
     settings = {
         "raw_root": str(raw), "source": str(source) if source else None,
         "source_mode": "template" if options.template else "manifest" if options.manifest else "scan",
@@ -249,6 +239,16 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         save_json(checkpoint, state)
 
     layout, jobs = read_jobs(manifest, output, options.processing_group)
+    if not tesseract and any(batch["processing_group"] in OCR_GROUPS for batch, _, _ in jobs):
+        detected = find_tesseract()
+        if detected:
+            try:
+                TesseractReader(detected, options.tesseract_languages)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                log_event(log, f"Tesseract tự dò chưa dùng được, tiếp tục với cấu hình tài liệu: {error}")
+            else:
+                tesseract = detected
+                log_event(log, f"Tesseract tự dò: {tesseract}")
     completed = set(state["completed_batches"])
     uploader = None
     if layout and options.test_limit is None:
@@ -490,15 +490,12 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                     return pause_job(output, job, jobs, completed, checkpoint, state, log)
                 if options.proposed_labels:
                     write_report(output, jobs, completed | {batch["batch_id"]})
-            if not published and (options.agents or batch["processing_group"] in {"anh-ocr", "pdf"}):
+            if not published and batch["processing_group"] != "anh-ocr" and (options.agents or batch["processing_group"] == "pdf"):
                 from core.processing.ocr_review import export_clean_content
                 export_clean_content(directory / "silver_filled.jsonl")
-            if batch["processing_group"] == "anh-ocr":
-                other = split_images(directory)
-                log_event(log, f"Ảnh không có chữ OCR: {other}")
             for part in batch_folders(directory):
                 silver = part / "silver_filled.jsonl"
-                if options.aero and batch["processing_group"] in {"anh-ocr", "pdf", "archive"}:
+                if options.aero and batch["processing_group"] in {"pdf", "archive"}:
                     from core.processing.ocr_review import (
                         export_aero_content, export_aero_search,
                         export_aero_unresolved)
@@ -665,7 +662,19 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
              project=batch.get("project"), files=batch["record_count"])
     group = batch["processing_group"]
     ai_budget_available = options.vlm and (options.vlm_limit == 0 or remaining > 0)
-    use_vlm = ai_budget_available and group == "anh-ocr"
+    if group == "anh-ocr":
+        # Keep the historical route for existing manifests and checkpoints.
+        directory.mkdir(parents=True, exist_ok=True)
+        base = directory / "silver_base.jsonl"
+        cmd = [sys.executable, "-m", "silver_transfer", "fill", "--image-captions",
+               "--template", str(template), "--raw-root", str(raw), "--output", str(base),
+               "--pause-file", str(pause_file)]
+        if reuse and (reuse / base.name).is_file():
+            cmd.extend(["--reuse-base", str(reuse / base.name)])
+        log_event(log, f"Lô {number}/{total} • Mô tả ảnh bằng Qwen và SigLIP2, không OCR")
+        run_command(cmd, log, cwd=ENGINE)
+        shutil.copyfile(base, directory / "silver_filled.jsonl")
+        return 0
     directory.parent.mkdir(parents=True, exist_ok=True)
     args = [
         "run", "--template", str(template), "--raw-root", str(raw),
@@ -678,7 +687,7 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
         args.extend(["--oda-path", str(oda)])
     if getattr(options, "archive_temp_dir", None):
         args.extend(["--archive-temp-dir", str(options.archive_temp_dir)])
-    if group == "anh-ocr" or options.proposed_labels or options.agents:
+    if options.proposed_labels or options.agents:
         args.append("--defer-handoff")
     if ai_budget_available and not (options.agents and "spell" in options.agents["roles"]):
         args.extend([
@@ -718,23 +727,6 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
         f"AI {correction_calls} lượt, lỗi AI {correction_report.get('llm_errors', 0)}; "
         f"debug: {correction_report.get('debug_file')}"
     )
-    remaining_for_vlm = (
-        0 if options.vlm_limit == 0 else max(0, remaining - correction_calls)
-    )
-    should_run_vlm = use_vlm and (options.vlm_limit == 0 or remaining_for_vlm > 0)
-    if should_run_vlm:
-        progress("vlm", path=str(filled.with_suffix(".vlm.tmp")), target=str(filled))
-        resume_args = []
-        if reuse and (reuse / "silver_filled.vlm-paused.jsonl").is_file():
-            resume_args = ["--resume-rows", str(reuse / "silver_filled.vlm-paused.jsonl")]
-        run_command([
-            sys.executable, "-m", "core.ai.vlm_reader", "--silver", str(filled),
-            "--raw-root", str(raw), "--cache", str(DATA / "cache" / "vlm"),
-            "--model", options.vlm_model, "--limit", str(remaining_for_vlm),
-            "--pause-file", str(pause_file), *resume_args,
-        ], log, cwd=ENGINE)
-        report = json.loads((directory / "vlm_usage.json").read_text(encoding="utf-8"))
-        calls += report.get("calls", 0)
     if options.font_agents:
         font_report = directory / "font_report.jsonl"
         font_audit = directory / "font_repair_audit.jsonl"
@@ -811,7 +803,7 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
                   f"File tương tự: {similar_info.get('records_with_similar', 0)}/"
                   f"{similar_info.get('records', 0)} record có similar_files "
                   f"trong {similar_info.get('folders', 0)} folder chung")
-    if group == "anh-ocr" or options.proposed_labels or options.agents:
+    if options.proposed_labels or options.agents:
         from core.processing.ocr_review import separate_image_ocr_details
 
         separate_image_ocr_details(filled)
