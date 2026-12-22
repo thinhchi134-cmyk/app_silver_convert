@@ -64,6 +64,32 @@ class IncrementalUploadTests(unittest.TestCase):
             IncrementalExport(self.root, 5000).publish(batch)
         self.assertEqual(path.read_bytes(), b"changed")
 
+    def test_partial_batch_publishes_only_resolved_records(self):
+        """Tệp nguồn không resolve được: lô vẫn publish các bản ghi đã khớp."""
+        batch = self.batch(1)
+        run = self.root / batch["output_dir"]
+        ambiguous = dict(document_id="d9", version_id="v9", file_name="plot.log",
+                         status="AMBIGUOUS", chunks=[], content_complete=False,
+                         detail="ambiguous source path: 2 matching raw files")
+        with (run / "silver_filled.jsonl").open("a", encoding="utf8") as stream:
+            stream.write("\n" + json.dumps(ambiguous))
+        IncrementalExport(self.root, 5000).publish(batch)
+        path, = self.ready.rglob("*.jsonl")
+        rows = [json.loads(line) for line in path.read_text(encoding="utf8").splitlines()
+                if line.strip()]
+        self.assertEqual([row["version_id"] for row in rows], ["v1"])
+
+    def test_unexpected_record_with_content_still_raises(self):
+        batch = self.batch(1)
+        run = self.root / batch["output_dir"]
+        intruder = dict(document_id="d9", version_id="v9", file_name="other.pdf",
+                        status="SUCCESS", chunks=[dict(content="nội dung", chunk_no=1)])
+        with (run / "silver_filled.jsonl").open("a", encoding="utf8") as stream:
+            stream.write("\n" + json.dumps(intruder))
+        with self.assertRaisesRegex(ValueError, "Unexpected version with content"):
+            IncrementalExport(self.root, 5000).publish(batch)
+        self.assertFalse(self.ready.exists())
+
     def test_full_export_has_same_ocr_shape(self):
         export(self.root, dict(layout_version=2, batch_size_limit=5000,
                                batches=[self.batch(1)]))

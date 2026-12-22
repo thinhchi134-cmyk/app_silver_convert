@@ -172,8 +172,16 @@ def export(root, manifest, selected_group=None, *, session=None):
                 raise ValueError(f"Archive inventory cannot distinguish versions in {run}")
             for record in map(json.loads, batch_lines(run / "silver_filled.jsonl")):
                 record_id = identity(record)
-                if record_id in seen or record_id not in batch_expected:
-                    raise ValueError(f"Unexpected or duplicate version: {record_id}")
+                if record_id in seen:
+                    raise ValueError(f"Duplicate version: {record_id}")
+                if record_id not in batch_expected:
+                    # Tệp nguồn không resolve được (AMBIGUOUS/thiếu tệp): pipeline vẫn
+                    # ghi đủ bản ghi vào silver_filled.jsonl để báo lỗi, nhưng lô này
+                    # chỉ publish các bản ghi đã khớp. Bỏ qua bản ghi chưa qua xử lý;
+                    # bản ghi có nội dung mà không nằm trong manifest là lỗi thật.
+                    if record.get("chunks"):
+                        raise ValueError(f"Unexpected version with content: {record_id}")
+                    continue
                 seen.add(record_id)
                 for table in tables.pop(record["version_id"], []):
                     if table["document_id"] != record["document_id"]:
