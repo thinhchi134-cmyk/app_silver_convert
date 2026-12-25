@@ -153,10 +153,14 @@ def main_build(args):
                 continue
             content = str(chunk.get('content') or '')[:args.max_chars]
             ck = f'{asset_id}:{i}'
+            # section_title (ví dụ "Worksheet: X · Rows 4-53 · Cols: ...") phải
+            # vào FTS: không thì hit không biết thuộc sheet/dải dòng nào.
+            section = str(chunk.get('section_title') or '').strip()
+            indexed_title = f"{search_title} {section}".strip()
             conn.execute('INSERT INTO chunks VALUES (?,?,?,?,?)', (ck, asset_id, chunk.get('page_number'), content, 'verified'))
             conn.execute('INSERT INTO text_fts VALUES (?,?,?,?)',
                          (ck, *(unicodedata.normalize('NFC', value) for value in (
-                             filename, search_title, content))))
+                             filename, indexed_title, content))))
             if content:
                 totals['text_chunks'] += 1
         if image_flag and path and status != 'HASH_MISMATCH':
@@ -200,7 +204,8 @@ def main_build(args):
                               state))
                 conn.execute('INSERT INTO text_fts VALUES (?,?,?,?)',
                              (ck, *(unicodedata.normalize('NFC', value)
-                                    for value in (file_name, title,
+                                    for value in (file_name,
+                                                  f"{title} {str(e.get('section_title') or '').strip()}".strip(),
                                                   content))))
                 totals[f'aero_{state}'] += 1
     conn.commit()
