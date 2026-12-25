@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import os
+import re
 import warnings
 
 from core.readers.base_reader import chunk
@@ -17,66 +18,61 @@ def _clip(value, limit):
     return text
 
 
-def _flatten(value, prefix, lines, *, max_lines=120, max_value_chars=1000, depth=0):
-    """Chuyển dict/list tham số BIM thành các dòng dễ tìm kiếm."""
-    if len(lines) >= max_lines or depth > 6 or value is None:
-        return
-    if isinstance(value, dict):
-        for key, child in value.items():
-            if len(lines) >= max_lines:
-                break
-            _flatten(child, f"{prefix}.{key}" if prefix else str(key), lines,
-                     max_lines=max_lines, max_value_chars=max_value_chars, depth=depth + 1)
-    elif isinstance(value, (list, tuple)):
-        for index, child in enumerate(value[:max_lines - len(lines)]):
-            _flatten(child, f"{prefix}[{index}]", lines, max_lines=max_lines,
-                     max_value_chars=max_value_chars, depth=depth + 1)
-    else:
-        rendered = _clip(value, max_value_chars)
-        if rendered:
-            lines.append(f"{prefix}: {rendered}" if prefix else rendered)
+# Tên vật liệu Revit auto-sinh (màu RGB, phase, grade thép) không mang thông
+# tin dự án — quyết định user 25/12/2026: record RVT chỉ giữ metadata và tên
+# vật liệu dedup; phần tử chỉ có ID số (Wall/Floor/Framing…) thì bỏ vì không
+# phục vụ tìm kiếm.
+AUTO_MATERIAL_PATTERNS = (
+    re.compile(r"^Render Material \d+-\d+-\d+$"),
+    re.compile(r"^Phase-"),
+    re.compile(r"^Grade \d+$"),
+)
 
 
-def _element_text(element, max_chars):
-    element_id = element.get("id", "?")
-    class_name = element.get("class_name", "Element")
-    lines = [f"Phần tử Revit: {class_name}; element_id={element_id}."]
-    for field in ("typed", "parameters"):
-        value = element.get(field)
-        if value not in (None, {}, []):
-            _flatten(value, field, lines)
-    text = "\n".join(lines)
-    return _clip(text, max_chars)
+def _material_names(elements):
+    """Tên vật liệu dedup (không phân biệt hoa thường) từ các phần tử Material."""
+    names = []
+    seen = set()
+    auto = 0
+    for element in elements:
+        if element.get("class_name") != "Material":
+            continue
+        typed = element.get("typed") or {}
+        name = str(typed.get("name") or "").strip()
+        if not name:
+            continue
+        if any(pattern.match(name) for pattern in AUTO_MATERIAL_PATTERNS):
+            auto += 1
+            continue
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        names.append(name)
+    names.sort(key=str.casefold)
+    return names, auto
 
 
-def _pack_element_chunks(elements, max_records, max_chunk_chars, max_element_chars):
-    result = []
-    current = []
-    current_size = 0
-    first_index = 1
-    included = 0
-    for index, element in enumerate(elements[:max_records], start=1):
-        text = _element_text(element, max_element_chars)
-        if current and current_size + len(text) + 2 > max_chunk_chars:
-            last_index = index - 1
-            result.append(chunk(
-                len(result) + 1,
-                "\n\n".join(current),
-                f"Revit elements {first_index}-{last_index}",
-            ))
-            current = []
-            current_size = 0
-            first_index = index
-        current.append(text)
-        current_size += len(text) + (2 if len(current) > 1 else 0)
-        included += 1
-    if current:
-        result.append(chunk(
-            len(result) + 1,
-            "\n\n".join(current),
-            f"Revit elements {first_index}-{first_index + len(current) - 1}",
-        ))
-    return result, included
+def _material_chunk(names, auto_filtered, max_chunk_chars):
+    """Một chunk duy nhất gom toàn bộ tên vật liệu, cắt theo giới hạn ký tự."""
+    if not names:
+        return None
+    header = (f"Vật liệu trong mô hình: {len(names)} tên"
+              + (f", đã lọc {auto_filtered} tên auto-sinh của Revit" if auto_filtered else "")
+              + ":")
+    lines = [header]
+    size = len(header) + 1
+    kept = 0
+    for name in names:
+        if size + len(name) + 1 > max_chunk_chars:
+            break
+        lines.append(name)
+        size += len(name) + 1
+        kept += 1
+    if kept < len(names):
+        lines.append(f"… còn {len(names) - kept} tên vật liệu khác vượt giới hạn "
+                     f"{max_chunk_chars} ký tự.")
+    return chunk(1, "\n".join(lines), "Revit material names")
 
 
 def _schedule_chunks(schedule_csv, max_records, max_chunk_chars):
@@ -125,7 +121,6 @@ def read(path, ext=".rvt", ocr=None):
     max_file_bytes = positive_env("SILVER_RVT_MAX_FILE_BYTES", 2 * 1024 * 1024 * 1024)
     max_elements = positive_env("SILVER_RVT_MAX_ELEMENTS", 20000)
     max_chunk_chars = positive_env("SILVER_RVT_MAX_CHUNK_CHARS", 8000)
-    max_element_chars = positive_env("SILVER_RVT_MAX_ELEMENT_CHARS", 5000)
     if size > max_file_bytes:
         detail = (
             f"RVT lớn {size} byte, vượt giới hạn SILVER_RVT_MAX_FILE_BYTES="
@@ -175,15 +170,17 @@ def read(path, ext=".rvt", ocr=None):
         pass
     output = [chunk(1, "\n".join(metadata_lines), "Revit model metadata")]
 
-    element_chunks, included = _pack_element_chunks(
-        elements, max_elements, max_chunk_chars, max_element_chars,
-    )
-    if element_chunks:
-        for item in element_chunks:
-            item["chunk_no"] = len(output) + 1
-        output.extend(element_chunks)
-        extraction_method = "decoded Revit elements"
+    names, auto_filtered = [], 0
+    if elements:
+        names, auto_filtered = _material_names(elements[:max_elements])
+        names_chunk = _material_chunk(names, auto_filtered, max_chunk_chars)
+        if names_chunk:
+            names_chunk["chunk_no"] = len(output) + 1
+            output.append(names_chunk)
+        included = len(names)
+        extraction_method = "metadata + material names"
     else:
+        included = 0
         extraction_method = "metadata only"
         try:
             schedule, schedule_count = _schedule_chunks(
@@ -200,23 +197,33 @@ def read(path, ext=".rvt", ocr=None):
             extraction_method = "Revit element schedule CSV"
 
     partial_reasons = []
-    if total_count is not None and total_count > included:
-        partial_reasons.append(f"đọc {included}/{total_count} phần tử")
-    if included >= max_elements:
-        partial_reasons.append(f"đã chạm giới hạn SILVER_RVT_MAX_ELEMENTS={max_elements}")
+    if elements:
+        if total_count is not None and total_count > len(elements):
+            partial_reasons.append(f"giải mã {len(elements)}/{total_count} phần tử")
+        if len(elements) >= max_elements:
+            partial_reasons.append(f"đã chạm giới hạn SILVER_RVT_MAX_ELEMENTS={max_elements}")
     if unread_streams:
         partial_reasons.append(f"rvt-rs còn {len(unread_streams)} stream vượt giới hạn giải mã")
     if parse_warnings:
         partial_reasons.append("có cảnh báo giải mã: " + " | ".join(parse_warnings[:5]))
 
-    if included == 0:
+    if not elements and included == 0:
         status = "METADATA_ONLY"
         complete = False
         summary = "rvt-rs đọc được metadata nhưng không trích xuất được phần tử."
     else:
         complete = not partial_reasons
         status = "SUCCESS" if complete else "PARTIAL"
-        summary = f"Đã trích xuất {included} phần tử bằng {extraction_method}."
+        if elements and names:
+            summary = (f"Đã trích xuất metadata Revit và {len(names)} tên vật liệu dedup"
+                       + (f" (lọc {auto_filtered} tên auto-sinh của Revit)" if auto_filtered else "")
+                       + ". Phần tử chỉ có ID số không đưa vào record vì không phục vụ tìm kiếm.")
+        elif elements:
+            summary = (f"Đã trích xuất metadata Revit; {len(elements)} phần tử giải mã được"
+                       + (f" không còn tên vật liệu nào sau khi lọc {auto_filtered} tên auto-sinh."
+                          if auto_filtered else " không chứa tên vật liệu nào."))
+        else:
+            summary = f"Đã trích xuất {included} phần tử bằng {extraction_method}."
     if partial_reasons:
         summary += " Giới hạn/cảnh báo: " + "; ".join(partial_reasons) + "."
     summary = _clip(summary, 1900)
