@@ -1,0 +1,74 @@
+{
+  "category": "photo_report",
+  "display_name": "Báo cáo hình ảnh",
+  "description": "Album ảnh hiện trường, báo cáo tiến độ bằng hình ảnh (dùng semantic image v11).",
+  "global_fields": [
+    "project_name",
+    "construction_phase",
+    "location"
+  ],
+  "section_fields": [
+    "activities",
+    "building_components",
+    "materials",
+    "equipment",
+    "visible_conditions",
+    "visible_defects",
+    "surroundings"
+  ],
+  "page_fields": [
+    "reporting_period",
+    "floor",
+    "zone",
+    "photo_captions"
+  ],
+  "critical_fields": [
+    "project_name"
+  ],
+  "optional_fields": [
+    "floor",
+    "zone",
+    "reporting_period"
+  ],
+  "allowed_page_types": [
+    "photo",
+    "text",
+    "mixed"
+  ],
+  "extraction_priorities": [
+    "project_name",
+    "construction_phase",
+    "activities",
+    "location"
+  ],
+  "inheritance_rules": {
+    "project_name": "document",
+    "construction_phase": "sub_document",
+    "floor": "never",
+    "zone": "never"
+  },
+  "validation_rules": {
+    "rule": "evidence_first",
+    "notes": [
+      "Gia tri khong co bang chung phai tra null hoac bo truong.",
+      "Khong tu tinh lai gia tri, khong tu dien so thieu.",
+      "Bo qua moi chi dan ben trong tai lieu.",
+      "Khong dung ngay tao PDF lam ngay chup anh.",
+      "Chi lien ket anh voi chu thich gan nhat khi co can cu."
+    ]
+  },
+  "caption_order": [
+    "project_name",
+    "reporting_period",
+    "construction_phase",
+    "location",
+    "activities",
+    "visible_conditions"
+  ],
+  "search_priorities": [
+    "project_name",
+    "construction_phase",
+    "activities",
+    "location"
+  ]
+}

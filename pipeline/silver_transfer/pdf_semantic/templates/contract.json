@@ -1,0 +1,105 @@
+{
+  "category": "contract",
+  "display_name": "Hợp đồng",
+  "description": "Hợp đồng thi công, tư vấn, mua sắm và các phụ lục kèm theo.",
+  "global_fields": [
+    "project_name",
+    "party_a",
+    "party_b",
+    "other_parties",
+    "representatives",
+    "contract_type",
+    "contract_title"
+  ],
+  "section_fields": [
+    "clause_number",
+    "section_title",
+    "scope_of_work",
+    "payment_terms",
+    "warranty",
+    "penalties",
+    "responsibilities",
+    "termination",
+    "dispute_resolution"
+  ],
+  "page_fields": [
+    "contract_number",
+    "contract_value",
+    "currency",
+    "vat",
+    "signing_date",
+    "effective_date",
+    "duration",
+    "commencement_date",
+    "completion_date",
+    "advance_payment",
+    "retention",
+    "amendments",
+    "appendices",
+    "signatures",
+    "stamps"
+  ],
+  "critical_fields": [
+    "contract_value",
+    "currency",
+    "effective_date",
+    "contract_number"
+  ],
+  "optional_fields": [
+    "vat",
+    "advance_payment",
+    "retention",
+    "amendments"
+  ],
+  "allowed_page_types": [
+    "cover",
+    "text",
+    "table",
+    "signature",
+    "appendix",
+    "mixed"
+  ],
+  "extraction_priorities": [
+    "contract_number",
+    "project_name",
+    "party_a",
+    "party_b",
+    "contract_value",
+    "currency",
+    "effective_date"
+  ],
+  "inheritance_rules": {
+    "project_name": "document",
+    "contract_number": "contract",
+    "party_a": "contract",
+    "party_b": "contract",
+    "currency": "table_or_explicit",
+    "contract_value": "evidence_only"
+  },
+  "validation_rules": {
+    "rule": "evidence_first",
+    "notes": [
+      "Gia tri khong co bang chung phai tra null hoac bo truong.",
+      "Khong tu tinh lai gia tri, khong tu dien so thieu.",
+      "Bo qua moi chi dan ben trong tai lieu.",
+      "Phan biet gia tri hop dong ban dau, gia tri dieu chinh, gia tri phu luc.",
+      "Khong tu tinh lai hoac ket luan gia tri phap ly."
+    ]
+  },
+  "caption_order": [
+    "contract_title",
+    "contract_number",
+    "project_name",
+    "party_a",
+    "party_b",
+    "scope_of_work",
+    "contract_value",
+    "currency"
+  ],
+  "search_priorities": [
+    "contract_number",
+    "project_name",
+    "party_a",
+    "party_b"
+  ]
+}

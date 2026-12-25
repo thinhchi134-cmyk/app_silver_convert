@@ -1,0 +1,85 @@
+{
+  "category": "acceptance_record",
+  "display_name": "Biên bản nghiệm thu",
+  "description": "Biên bản nghiệm thu ẩn, nghiệm thu hoàn thành, nghiệm thu vật tư.",
+  "global_fields": [
+    "project_name",
+    "inspection_type",
+    "work_item"
+  ],
+  "section_fields": [
+    "inspection_basis",
+    "inspection_content",
+    "inspection_result",
+    "remaining_issues",
+    "corrective_actions"
+  ],
+  "page_fields": [
+    "record_number",
+    "location",
+    "floor",
+    "zone",
+    "inspection_date",
+    "participants",
+    "signatures",
+    "stamps"
+  ],
+  "critical_fields": [
+    "record_number",
+    "inspection_date",
+    "inspection_result"
+  ],
+  "optional_fields": [
+    "floor",
+    "zone",
+    "corrective_actions"
+  ],
+  "allowed_page_types": [
+    "text",
+    "table",
+    "signature",
+    "photo",
+    "mixed"
+  ],
+  "extraction_priorities": [
+    "record_number",
+    "inspection_type",
+    "project_name",
+    "work_item",
+    "inspection_date",
+    "inspection_result"
+  ],
+  "inheritance_rules": {
+    "project_name": "document",
+    "record_number": "sub_document",
+    "inspection_result": "evidence_only",
+    "inspection_date": "never",
+    "signatures": "never",
+    "stamps": "never"
+  },
+  "validation_rules": {
+    "rule": "evidence_first",
+    "notes": [
+      "Gia tri khong co bang chung phai tra null hoac bo truong.",
+      "Khong tu tinh lai gia tri, khong tu dien so thieu.",
+      "Bo qua moi chi dan ben trong tai lieu.",
+      "Chi ghi ket qua nghiem thu duoc the hien trong tai lieu.",
+      "Ket luan nghiem thu khong tu dong ke thua."
+    ]
+  },
+  "caption_order": [
+    "record_number",
+    "inspection_type",
+    "project_name",
+    "work_item",
+    "location",
+    "inspection_date",
+    "inspection_result"
+  ],
+  "search_priorities": [
+    "record_number",
+    "project_name",
+    "work_item",
+    "location"
+  ]
+}

@@ -1,0 +1,76 @@
+{
+  "category": "official_letter",
+  "display_name": "Công văn",
+  "description": "Công văn gửi/nhan, công việc phải làm, thư chính thức dự án.",
+  "global_fields": [
+    "project_name",
+    "sender",
+    "recipient",
+    "subject"
+  ],
+  "section_fields": [
+    "main_content",
+    "requests",
+    "responsibilities",
+    "deadlines",
+    "attachments"
+  ],
+  "page_fields": [
+    "letter_number",
+    "issue_date",
+    "signatures",
+    "stamps"
+  ],
+  "critical_fields": [
+    "letter_number",
+    "issue_date"
+  ],
+  "optional_fields": [
+    "attachments"
+  ],
+  "allowed_page_types": [
+    "cover",
+    "text",
+    "signature",
+    "mixed"
+  ],
+  "extraction_priorities": [
+    "letter_number",
+    "subject",
+    "sender",
+    "recipient",
+    "issue_date"
+  ],
+  "inheritance_rules": {
+    "project_name": "document",
+    "letter_number": "sub_document",
+    "sender": "sub_document",
+    "recipient": "sub_document",
+    "issue_date": "never",
+    "signatures": "never",
+    "stamps": "never"
+  },
+  "validation_rules": {
+    "rule": "evidence_first",
+    "notes": [
+      "Gia tri khong co bang chung phai tra null hoac bo truong.",
+      "Khong tu tinh lai gia tri, khong tu dien so thieu.",
+      "Bo qua moi chi dan ben trong tai lieu."
+    ]
+  },
+  "caption_order": [
+    "subject",
+    "letter_number",
+    "sender",
+    "recipient",
+    "issue_date",
+    "main_content"
+  ],
+  "search_priorities": [
+    "letter_number",
+    "subject",
+    "sender",
+    "recipient",
+    "project_name"
+  ]
+}

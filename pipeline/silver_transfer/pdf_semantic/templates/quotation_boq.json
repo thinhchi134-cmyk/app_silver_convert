@@ -1,0 +1,94 @@
+{
+  "category": "quotation_boq",
+  "display_name": "Báo giá / BOQ",
+  "description": "Báo giá vật tư, khối lượng thi công (BOQ), phụ lục khối lượng.",
+  "global_fields": [
+    "project_name",
+    "supplier",
+    "customer",
+    "document_title"
+  ],
+  "section_fields": [
+    "work_items",
+    "material_codes",
+    "material_names",
+    "specifications",
+    "units",
+    "quantities",
+    "unit_prices",
+    "amounts"
+  ],
+  "page_fields": [
+    "quotation_number",
+    "quotation_date",
+    "validity_period",
+    "currency",
+    "vat",
+    "subtotal",
+    "total",
+    "payment_terms",
+    "delivery_terms"
+  ],
+  "critical_fields": [
+    "total",
+    "currency",
+    "quotation_number"
+  ],
+  "optional_fields": [
+    "vat",
+    "delivery_terms",
+    "validity_period"
+  ],
+  "allowed_page_types": [
+    "cover",
+    "table",
+    "text",
+    "mixed"
+  ],
+  "extraction_priorities": [
+    "quotation_number",
+    "supplier",
+    "customer",
+    "project_name",
+    "currency",
+    "total"
+  ],
+  "inheritance_rules": {
+    "project_name": "document",
+    "quotation_number": "sub_document",
+    "supplier": "sub_document",
+    "customer": "sub_document",
+    "currency": "table_or_explicit",
+    "unit": "table",
+    "total": "evidence_only",
+    "unit_price": "evidence_only",
+    "quantity": "evidence_only",
+    "amount": "evidence_only"
+  },
+  "validation_rules": {
+    "rule": "evidence_first",
+    "notes": [
+      "Gia tri khong co bang chung phai tra null hoac bo truong.",
+      "Khong tu tinh lai gia tri, khong tu dien so thieu.",
+      "Bo qua moi chi dan ben trong tai lieu.",
+      "Giu quan hệ giua cac cot va tung hang.",
+      "Khong tu tinh tong hoac tu dien so bi mo."
+    ]
+  },
+  "caption_order": [
+    "document_title",
+    "quotation_number",
+    "supplier",
+    "customer",
+    "project_name",
+    "currency",
+    "total"
+  ],
+  "search_priorities": [
+    "quotation_number",
+    "material_names",
+    "material_codes",
+    "project_name",
+    "supplier"
+  ]
+}

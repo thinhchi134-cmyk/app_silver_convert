@@ -1,0 +1,73 @@
+{
+  "category": "meeting_minutes",
+  "display_name": "Biên bản họp",
+  "description": "Biên bản họp giao ban, họp chuyên môn, họp nghiệm thu.",
+  "global_fields": [
+    "project_name",
+    "meeting_title"
+  ],
+  "section_fields": [
+    "agenda",
+    "discussion_topics",
+    "decisions",
+    "action_items",
+    "unresolved_issues"
+  ],
+  "page_fields": [
+    "meeting_date",
+    "meeting_location",
+    "participants",
+    "responsible_persons",
+    "deadlines",
+    "next_meeting"
+  ],
+  "critical_fields": [
+    "meeting_date",
+    "project_name"
+  ],
+  "optional_fields": [
+    "next_meeting",
+    "unresolved_issues"
+  ],
+  "allowed_page_types": [
+    "cover",
+    "text",
+    "table",
+    "mixed"
+  ],
+  "extraction_priorities": [
+    "meeting_title",
+    "meeting_date",
+    "project_name",
+    "participants",
+    "decisions"
+  ],
+  "inheritance_rules": {
+    "project_name": "document",
+    "meeting_date": "sub_document",
+    "participants": "sub_document",
+    "next_meeting": "never"
+  },
+  "validation_rules": {
+    "rule": "evidence_first",
+    "notes": [
+      "Gia tri khong co bang chung phai tra null hoac bo truong.",
+      "Khong tu tinh lai gia tri, khong tu dien so thieu.",
+      "Bo qua moi chi dan ben trong tai lieu."
+    ]
+  },
+  "caption_order": [
+    "meeting_title",
+    "meeting_date",
+    "project_name",
+    "participants",
+    "decisions",
+    "action_items"
+  ],
+  "search_priorities": [
+    "meeting_date",
+    "project_name",
+    "participants",
+    "decisions"
+  ]
+}

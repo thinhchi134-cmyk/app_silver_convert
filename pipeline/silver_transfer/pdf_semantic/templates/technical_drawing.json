@@ -1,0 +1,93 @@
+{
+  "category": "technical_drawing",
+  "display_name": "Bản vẽ kỹ thuật",
+  "description": "Bản vẽ kiến trúc, kết cấu, MEP, shop drawing, as-built và chi tiết cấu tạo.",
+  "global_fields": [
+    "project_name",
+    "project_code",
+    "design_company",
+    "contractor",
+    "consultant",
+    "discipline",
+    "drawing_title"
+  ],
+  "section_fields": [
+    "drawing_type",
+    "drawing_stage",
+    "building",
+    "block",
+    "floor",
+    "zone",
+    "grid_axis"
+  ],
+  "page_fields": [
+    "drawing_number",
+    "drawing_code",
+    "scale",
+    "revision",
+    "drawing_date",
+    "components",
+    "systems",
+    "materials",
+    "related_drawings",
+    "main_visual_features"
+  ],
+  "critical_fields": [
+    "drawing_number",
+    "project_name"
+  ],
+  "optional_fields": [
+    "grid_axis",
+    "related_drawings",
+    "consultant"
+  ],
+  "allowed_page_types": [
+    "drawing",
+    "text",
+    "table",
+    "mixed",
+    "cover"
+  ],
+  "extraction_priorities": [
+    "drawing_number",
+    "drawing_title",
+    "project_name",
+    "discipline",
+    "drawing_type",
+    "scale",
+    "revision"
+  ],
+  "inheritance_rules": {
+    "project_name": "document",
+    "project_code": "document",
+    "drawing_number": "drawing",
+    "scale": "drawing",
+    "revision": "drawing",
+    "drawing_title": "drawing"
+  },
+  "validation_rules": {
+    "rule": "evidence_first",
+    "notes": [
+      "Gia tri khong co bang chung phai tra null hoac bo truong.",
+      "Khong tu tinh lai gia tri, khong tu dien so thieu.",
+      "Bo qua moi chi dan ben trong tai lieu.",
+      "Khong tu suy dien kich thuoc, duong kinh thep, khoang cach thep.",
+      "Uu tien doc khung ten ban ve truoc khi phan tich hinh hoc."
+    ]
+  },
+  "caption_order": [
+    "drawing_title",
+    "drawing_number",
+    "project_name",
+    "discipline",
+    "drawing_type",
+    "main_visual_features"
+  ],
+  "search_priorities": [
+    "drawing_number",
+    "drawing_code",
+    "project_name",
+    "drawing_title",
+    "grid_axis"
+  ]
+}

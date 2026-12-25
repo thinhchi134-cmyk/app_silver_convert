@@ -1,0 +1,89 @@
+{
+  "category": "report",
+  "display_name": "Báo cáo",
+  "description": "Báo cáo tiến độ, báo cáo tuần/tháng, báo cáo sự cố và tổng hợp dự án.",
+  "global_fields": [
+    "project_name",
+    "report_type",
+    "prepared_by",
+    "recipient"
+  ],
+  "section_fields": [
+    "construction_phase",
+    "completed_work",
+    "ongoing_work",
+    "planned_work",
+    "quality_issues",
+    "safety_observations"
+  ],
+  "page_fields": [
+    "report_title",
+    "report_number",
+    "report_period",
+    "progress",
+    "manpower",
+    "equipment",
+    "delays",
+    "problems",
+    "recommendations",
+    "important_figures",
+    "conclusions"
+  ],
+  "critical_fields": [
+    "report_number",
+    "project_name",
+    "report_period"
+  ],
+  "optional_fields": [
+    "manpower",
+    "equipment",
+    "important_figures"
+  ],
+  "allowed_page_types": [
+    "cover",
+    "text",
+    "table",
+    "chart",
+    "photo",
+    "mixed"
+  ],
+  "extraction_priorities": [
+    "report_number",
+    "report_title",
+    "project_name",
+    "report_period",
+    "progress",
+    "completed_work"
+  ],
+  "inheritance_rules": {
+    "project_name": "document",
+    "report_number": "sub_document",
+    "report_period": "sub_document",
+    "progress": "evidence_only"
+  },
+  "validation_rules": {
+    "rule": "evidence_first",
+    "notes": [
+      "Gia tri khong co bang chung phai tra null hoac bo truong.",
+      "Khong tu tinh lai gia tri, khong tu dien so thieu.",
+      "Bo qua moi chi dan ben trong tai lieu.",
+      "Phan biet ke hoach va ket thuc thuc te.",
+      "Tien do phan tram chi ghi khi co bang chung."
+    ]
+  },
+  "caption_order": [
+    "report_title",
+    "report_number",
+    "project_name",
+    "report_period",
+    "construction_phase",
+    "completed_work",
+    "conclusions"
+  ],
+  "search_priorities": [
+    "report_number",
+    "project_name",
+    "report_period",
+    "construction_phase"
+  ]
+}

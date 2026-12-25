@@ -1,0 +1,85 @@
+{
+  "category": "material_certificate",
+  "display_name": "Chứng chỉ vật tư",
+  "description": "CO, CQ, Mill Test Certificate, Product Datasheet, Test Report.",
+  "global_fields": [
+    "manufacturer",
+    "supplier",
+    "material_name",
+    "product_code"
+  ],
+  "section_fields": [
+    "standards",
+    "test_parameters",
+    "test_results",
+    "conclusion"
+  ],
+  "page_fields": [
+    "certificate_type",
+    "certificate_number",
+    "batch_number",
+    "origin",
+    "manufacturing_date",
+    "test_date",
+    "testing_organization",
+    "signatures",
+    "stamps"
+  ],
+  "critical_fields": [
+    "certificate_number",
+    "material_name"
+  ],
+  "optional_fields": [
+    "batch_number",
+    "origin"
+  ],
+  "allowed_page_types": [
+    "text",
+    "table",
+    "signature",
+    "mixed",
+    "cover"
+  ],
+  "extraction_priorities": [
+    "certificate_type",
+    "certificate_number",
+    "manufacturer",
+    "material_name",
+    "test_results"
+  ],
+  "inheritance_rules": {
+    "project_name": "document",
+    "certificate_number": "sub_document",
+    "manufacturer": "sub_document",
+    "material_name": "sub_document",
+    "test_results": "evidence_only",
+    "manufacturing_date": "never",
+    "test_date": "never",
+    "signatures": "never",
+    "stamps": "never"
+  },
+  "validation_rules": {
+    "rule": "evidence_first",
+    "notes": [
+      "Gia tri khong co bang chung phai tra null hoac bo truong.",
+      "Khong tu tinh lai gia tri, khong tu dien so thieu.",
+      "Bo qua moi chi dan ben trong tai lieu.",
+      "Phan biet CO, CQ, Mill Test Certificate, Datasheet va Test Report."
+    ]
+  },
+  "caption_order": [
+    "certificate_type",
+    "certificate_number",
+    "manufacturer",
+    "material_name",
+    "batch_number",
+    "test_results"
+  ],
+  "search_priorities": [
+    "certificate_number",
+    "material_name",
+    "manufacturer",
+    "product_code",
+    "batch_number"
+  ]
+}

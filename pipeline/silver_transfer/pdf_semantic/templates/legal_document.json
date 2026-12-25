@@ -1,0 +1,79 @@
+{
+  "category": "legal_document",
+  "display_name": "Văn bản pháp lý",
+  "description": "Giấy phép, quyết định, văn bản pháp luật, chứng chỉ liên quan dự án.",
+  "global_fields": [
+    "organization",
+    "project_name",
+    "location",
+    "legal_subject"
+  ],
+  "section_fields": [
+    "main_content",
+    "conditions",
+    "referenced_documents"
+  ],
+  "page_fields": [
+    "document_type",
+    "document_number",
+    "issuing_authority",
+    "issue_date",
+    "effective_date",
+    "expiry_date",
+    "signatures",
+    "stamps"
+  ],
+  "critical_fields": [
+    "document_number",
+    "issue_date",
+    "effective_date"
+  ],
+  "optional_fields": [
+    "expiry_date",
+    "referenced_documents"
+  ],
+  "allowed_page_types": [
+    "cover",
+    "text",
+    "signature",
+    "mixed"
+  ],
+  "extraction_priorities": [
+    "document_type",
+    "document_number",
+    "issuing_authority",
+    "issue_date",
+    "effective_date"
+  ],
+  "inheritance_rules": {
+    "project_name": "document",
+    "document_number": "sub_document",
+    "issuing_authority": "sub_document",
+    "issue_date": "never",
+    "effective_date": "never",
+    "signatures": "never",
+    "stamps": "never"
+  },
+  "validation_rules": {
+    "rule": "evidence_first",
+    "notes": [
+      "Gia tri khong co bang chung phai tra null hoac bo truong.",
+      "Khong tu tinh lai gia tri, khong tu dien so thieu.",
+      "Bo qua moi chi dan ben trong tai lieu."
+    ]
+  },
+  "caption_order": [
+    "document_type",
+    "document_number",
+    "issuing_authority",
+    "issue_date",
+    "effective_date",
+    "legal_subject"
+  ],
+  "search_priorities": [
+    "document_number",
+    "issuing_authority",
+    "project_name",
+    "legal_subject"
+  ]
+}

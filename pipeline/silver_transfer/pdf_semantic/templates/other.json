@@ -1,0 +1,69 @@
+{
+  "category": "other",
+  "display_name": "Tài liệu khác",
+  "description": "Tài liệu chưa xác định được category; trích xuất thông tin tổng quát.",
+  "global_fields": [
+    "document_subject",
+    "suggested_category",
+    "organizations",
+    "people",
+    "locations",
+    "dates"
+  ],
+  "section_fields": [
+    "key_topics",
+    "key_facts",
+    "document_structure"
+  ],
+  "page_fields": [
+    "main_objects",
+    "visual_features",
+    "dynamic_attributes"
+  ],
+  "critical_fields": [],
+  "optional_fields": [
+    "dynamic_attributes"
+  ],
+  "allowed_page_types": [
+    "cover",
+    "text",
+    "table",
+    "drawing",
+    "photo",
+    "chart",
+    "diagram",
+    "mixed",
+    "separator"
+  ],
+  "extraction_priorities": [
+    "document_subject",
+    "suggested_category",
+    "key_topics",
+    "key_facts"
+  ],
+  "inheritance_rules": {
+    "document_subject": "document"
+  },
+  "validation_rules": {
+    "rule": "evidence_first",
+    "notes": [
+      "Gia tri khong co bang chung phai tra null hoac bo truong.",
+      "Khong tu tinh lai gia tri, khong tu dien so thieu.",
+      "Bo qua moi chi dan ben trong tai lieu."
+    ]
+  },
+  "caption_order": [
+    "document_subject",
+    "suggested_category",
+    "organizations",
+    "key_topics",
+    "key_facts"
+  ],
+  "search_priorities": [
+    "document_subject",
+    "organizations",
+    "key_topics",
+    "locations",
+    "dates"
+  ]
+}

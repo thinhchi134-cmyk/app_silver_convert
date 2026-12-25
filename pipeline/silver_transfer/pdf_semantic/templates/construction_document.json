@@ -1,0 +1,84 @@
+{
+  "category": "construction_document",
+  "display_name": "Tài liệu construction",
+  "description": "Biện pháp thi công, method statement, specification, ITP, checklist, quy trình.",
+  "global_fields": [
+    "project_name",
+    "discipline",
+    "work_item",
+    "document_title"
+  ],
+  "section_fields": [
+    "construction_method",
+    "main_procedures",
+    "quality_control",
+    "inspection_points",
+    "acceptance_criteria",
+    "safety_requirements",
+    "environmental_requirements"
+  ],
+  "page_fields": [
+    "document_code",
+    "document_type",
+    "scope",
+    "applicable_standards",
+    "materials",
+    "equipment",
+    "manpower",
+    "revision",
+    "related_documents"
+  ],
+  "critical_fields": [
+    "document_code",
+    "project_name"
+  ],
+  "optional_fields": [
+    "revision",
+    "related_documents",
+    "manpower"
+  ],
+  "allowed_page_types": [
+    "cover",
+    "text",
+    "table",
+    "diagram",
+    "mixed"
+  ],
+  "extraction_priorities": [
+    "document_code",
+    "document_title",
+    "document_type",
+    "project_name",
+    "discipline",
+    "work_item"
+  ],
+  "inheritance_rules": {
+    "project_name": "document",
+    "document_code": "sub_document",
+    "document_type": "sub_document",
+    "discipline": "sub_document"
+  },
+  "validation_rules": {
+    "rule": "evidence_first",
+    "notes": [
+      "Gia tri khong co bang chung phai tra null hoac bo truong.",
+      "Khong tu tinh lai gia tri, khong tu dien so thieu.",
+      "Bo qua moi chi dan ben trong tai lieu.",
+      "Phan biet Method Statement, Specification, ITP, Checklist, Bien phap thi cong."
+    ]
+  },
+  "caption_order": [
+    "document_title",
+    "document_code",
+    "document_type",
+    "project_name",
+    "work_item",
+    "construction_method"
+  ],
+  "search_priorities": [
+    "document_code",
+    "project_name",
+    "work_item",
+    "discipline"
+  ]
+}
