@@ -22,6 +22,8 @@ from core.processing.job_state import (
     save_batch_errors, save_json, summarize, summarize_errors,
 )
 from core.ai.ai_client import DEFAULT_MODEL, OllamaClient
+from contextlib import ExitStack
+from core.ai.llm_policy import apply_batch_policy, llm_enabled
 from core.ai.agents import ROLES, run_agents
 from core.processing.pause import FILE_PAUSE_REQUEST, PAUSE_REQUEST, PAUSED_EXIT_CODE
 from core.processing.job_history import checkpoint_path, job_identity, lock_job
@@ -46,6 +48,13 @@ def progress(event, **fields):
 
 
 def run(options):
+    if options.no_content:
+        for flag in ("vlm", "llm_diacritic", "pdf_semantic", "aero", "font_agents",
+                     "file_describe", "semantic_review"):
+            setattr(options, flag, False)
+        options.agents = None
+        options.oda_path = options.tesseract_path = options.archive_temp_dir = None
+    apply_batch_policy(options)
     started = datetime.now(timezone.utc)
     output = (options.output or DATA / "output" / output_folder_name(started)).resolve()
     raw = resolve_share(options.raw_root) if str(options.raw_root).startswith("\\\\") else options.raw_root.resolve(strict=True)
@@ -144,6 +153,12 @@ def run(options):
 
 
 def process_job(options, output, raw, source, oda, tesseract, started, checkpoint, log):
+    options.no_content = getattr(options, "no_content", False)
+    with ExitStack() as resources:
+        return _process_job(options, output, raw, source, oda, tesseract, started, checkpoint, log, resources)
+
+
+def _process_job(options, output, raw, source, oda, tesseract, started, checkpoint, log, resources):
     job = checkpoint.parent
     if options.resume:
         state = json.loads(checkpoint.read_text(encoding="utf-8"))
@@ -158,12 +173,27 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         "ocr_device": options.ocr_device, "processing_group": options.processing_group,
         "batch_size": options.batch_size, "server_uploaded_at": options.server_uploaded_at,
     }
+    if options.no_content:
+        settings["no_content"] = True
+    if not llm_enabled() and not options.no_content:
+        settings["llm_enabled"] = False
+    if options.resume and not options.no_content and state["settings"].get("llm_enabled", True) != llm_enabled():
+        raise ValueError("Để tiếp tục, đặt công tắc LLM/VLM giống lúc bắt đầu job.")
     if options.vlm:
         settings.update(vlm_model=options.vlm_model, vlm_limit=options.vlm_limit)
     if options.llm_diacritic:
         settings.update(llm_model=options.llm_model, llm_limit=options.llm_limit)
     if options.aero:
         settings.update(aero=True)
+    if getattr(options, "pdf_semantic", False):
+        settings.update(pdf_semantic=True,
+                        pdf_semantic_mode=getattr(options, "pdf_semantic_mode", "BALANCED"),
+                        pdf_semantic_model=getattr(options, "pdf_semantic_model",
+                                                   "qwen3.5:4b"),
+                        pdf_verifier_model=getattr(options, "pdf_verifier_model",
+                                                   "qwen3.5:9b"),
+                        pdf_no_verify=getattr(options, "pdf_no_verify", False),
+                        pdf_retry_failed=getattr(options, "pdf_retry_failed", False))
     if options.font_agents:
         settings.update(font_agents=True, font_model=options.font_model)
     if options.file_describe:
@@ -211,7 +241,10 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         log_event(log, f"Bắt đầu: {output}")
         if not options.manifest:
             inventory = job / "input.jsonl"
-            if options.template:
+            if options.template and options.no_content:
+                from core.source.pending_export import filter_pending_template
+                log_event(log, filter_pending_template(source, raw, inventory))
+            elif options.template:
                 with source.open(encoding="utf-8-sig") as incoming, inventory.open("w", encoding="utf-8") as dest:
                     for line in incoming:
                         if line.strip():
@@ -239,7 +272,7 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
         save_json(checkpoint, state)
 
     layout, jobs = read_jobs(manifest, output, options.processing_group)
-    if not tesseract and any(batch["processing_group"] in OCR_GROUPS for batch, _, _ in jobs):
+    if not options.no_content and not tesseract and any(batch["processing_group"] in OCR_GROUPS for batch, _, _ in jobs):
         detected = find_tesseract()
         if detected:
             try:
@@ -261,7 +294,7 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
     project_totals = Counter(batch["project"] for batch, _, _ in jobs) if layout else Counter()
     project_files = Counter()
     project_files_saved = Counter()
-    by_name, by_relative = file_index(raw)
+    by_name, by_relative = ({}, {}) if options.no_content else file_index(raw)
     match_counts = {}
     partial_matches = {}
     pending_records = {}
@@ -276,6 +309,11 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                 if not line.strip():
                     continue
                 record = json.loads(line)
+                if options.no_content:
+                    matched += 1
+                    if keep:
+                        records.append((record, None))
+                    continue
                 path, _ = resolve_file(record, raw, by_name, by_relative)
                 if path is not None:
                     matched += 1
@@ -322,6 +360,7 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
     if not options.no_priority_queue:
         try:
             queue = JobQueue(job / "queue.sqlite")
+            resources.callback(queue.close)
             recovered = queue.recover_processing()
             if recovered:
                 log_event(log, f"Queue: khôi phục {recovered} job PROCESSING về PENDING "
@@ -333,6 +372,8 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
             tasks = []
             for batch_id, records in pending_records.items():
                 for record, path in records:
+                    if path is None:
+                        continue
                     try:
                         tasks.append((batch_id, job_id_for(record), path))
                     except ValueError:
@@ -418,12 +459,26 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
             for batch_id in publish_order:
                 if batch_id in by_id:
                     publish_batch(by_id[batch_id])
+                    # The previous run may have stopped between publish and
+                    # completion checkpoints. Replay already validated its files.
+                    if batch_id not in completed:
+                        completed.add(batch_id)
+                        state["completed_batches"].append(batch_id)
+                        if state.get("paused_batch") == batch_id:
+                            state.pop("paused_batch")
+                        if state.get("label_batch") == batch_id:
+                            state.pop("label_batch")
+                            state.pop("label_batch_calls", None)
+                        if queue:
+                            queue.set_batch_status(batch_id, "COMPLETED", completed=True)
+                        save_json(checkpoint, state)
+                        log_event(log, f"Đã khôi phục lô đã xuất: {batch_id}")
         else:
             for batch, _, _ in jobs:
                 if batch["batch_id"] in completed:
                     publish_batch(batch)
 
-    queue_list = list(plan)
+    queue_list = [item for item in plan if item[0]["batch_id"] not in completed]
     cursor = 0
     failed_ids = []
     while cursor < len(queue_list):
@@ -490,7 +545,7 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                     return pause_job(output, job, jobs, completed, checkpoint, state, log)
                 if options.proposed_labels:
                     write_report(output, jobs, completed | {batch["batch_id"]})
-            if not published and batch["processing_group"] != "anh-ocr" and (options.agents or batch["processing_group"] == "pdf"):
+            if not options.no_content and not published and batch["processing_group"] != "anh-ocr" and (options.agents or batch["processing_group"] == "pdf"):
                 from core.processing.ocr_review import export_clean_content
                 export_clean_content(directory / "silver_filled.jsonl")
             for part in batch_folders(directory):
@@ -507,7 +562,7 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
                         log_event(log, f"AERO content: {final}")
                         log_event(log, f"AERO unresolved: {unresolved}")
                         log_event(log, f"AERO search: {search}")
-                if (options.proposed_labels or options.agents or batch["processing_group"] == "anh-ocr") and silver.stat().st_size:
+                if not options.no_content and (options.proposed_labels or options.agents or batch["processing_group"] == "anh-ocr") and silver.stat().st_size:
                     for args, folder in ((["index", "build"], "search"), (["finalize"], "handoff")):
                         if (part / folder).exists():
                             retain_partial(output, part / folder)
@@ -608,6 +663,7 @@ def process_job(options, output, raw, source, oda, tesseract, started, checkpoin
     summarize_errors(job, jobs, completed, stopped_batches=state.get("failed_details", ()))
     if uploader:
         (output / "upload_ready").mkdir(exist_ok=True)
+        log_event(log, f"File tổng: {uploader.finish()}")
     from core.processing.archive_retry import save_report
 
     save_report(output, job / "output.jsonl")
@@ -661,6 +717,12 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
     progress("batch", number=number, total=total, group=batch["processing_group"],
              project=batch.get("project"), files=batch["record_count"])
     group = batch["processing_group"]
+    if getattr(options, "no_content", False):
+        from core.source.pending_export import write_pending_batch
+        write_pending_batch(template, directory, pause_file, reuse, raw, directory.parents[2] if not (options.template or options.manifest) else None)
+        if options.similar_files:
+            add_similar_files(directory, directory / "silver_filled.jsonl", log)
+        return 0
     ai_budget_available = options.vlm and (options.vlm_limit == 0 or remaining > 0)
     if group == "anh-ocr":
         # Keep the historical route for existing manifests and checkpoints.
@@ -669,9 +731,12 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
         cmd = [sys.executable, "-m", "silver_transfer", "fill", "--image-captions",
                "--template", str(template), "--raw-root", str(raw), "--output", str(base),
                "--pause-file", str(pause_file)]
+        if batch.get("upload_time_sources") == ["server_override"] and batch.get("uploaded_at"):
+            cmd.extend(["--image-uploaded-at", batch["uploaded_at"]])
         if reuse and (reuse / base.name).is_file():
             cmd.extend(["--reuse-base", str(reuse / base.name)])
-        log_event(log, f"Lô {number}/{total} • Mô tả ảnh bằng Qwen và SigLIP2, không OCR")
+        action = "Mô tả ảnh bằng Qwen và SigLIP2" if llm_enabled() else "Ảnh chỉ lấy metadata (LLM tắt)"
+        log_event(log, f"Lô {number}/{total} • {action}")
         run_command(cmd, log, cwd=ENGINE)
         shutil.copyfile(base, directory / "silver_filled.jsonl")
         return 0
@@ -683,6 +748,18 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
     ]
     if reuse:
         args.extend(["--reuse-base", str(reuse / "silver_base.jsonl")])
+    if getattr(options, "pdf_semantic", False) and group == "pdf":
+        args.append("--pdf-semantic")
+        args.extend(["--pdf-semantic-mode",
+                     str(getattr(options, "pdf_semantic_mode", "BALANCED"))])
+        args.extend(["--pdf-semantic-model",
+                     str(getattr(options, "pdf_semantic_model", "qwen3.5:4b"))])
+        args.extend(["--pdf-verifier-model",
+                     str(getattr(options, "pdf_verifier_model", "qwen3.5:9b"))])
+        if getattr(options, "pdf_no_verify", False):
+            args.append("--pdf-no-verify")
+        if getattr(options, "pdf_retry_failed", False):
+            args.append("--pdf-retry-failed")
     if oda:
         args.extend(["--oda-path", str(oda)])
     if getattr(options, "archive_temp_dir", None):
@@ -792,17 +869,7 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
                   f"{kept_total}, token hiếm có ứng viên "
                   f"{semantic_info.get('rare_tokens_seen', 0)}; debug: {semantic_audit}")
     if options.similar_files:
-        similar_usage = directory / "similar_files_usage.json"
-        progress("similar", target=str(filled))
-        run_command([
-            sys.executable, "-m", "core.processing.similar_files",
-            "--silver", str(filled), "--in-place", "--usage", str(similar_usage),
-        ], log, cwd=ENGINE)
-        similar_info = json.loads(similar_usage.read_text(encoding="utf-8"))
-        log_event(log,
-                  f"File tương tự: {similar_info.get('records_with_similar', 0)}/"
-                  f"{similar_info.get('records', 0)} record có similar_files "
-                  f"trong {similar_info.get('folders', 0)} folder chung")
+        add_similar_files(directory, filled, log)
     if options.proposed_labels or options.agents:
         from core.processing.ocr_review import separate_image_ocr_details
 
@@ -813,9 +880,24 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
     return calls
 
 
+def add_similar_files(directory, filled, log):
+    similar_usage = directory / "similar_files_usage.json"
+    progress("similar", target=str(filled))
+    run_command([
+        sys.executable, "-m", "core.processing.similar_files",
+        "--silver", str(filled), "--in-place", "--usage", str(similar_usage),
+    ], log, cwd=ENGINE)
+    similar_info = json.loads(similar_usage.read_text(encoding="utf-8"))
+    log_event(log,
+              f"File tương tự: {similar_info.get('records_with_similar', 0)}/"
+              f"{similar_info.get('records', 0)} record có similar_files "
+              f"trong {similar_info.get('folders', 0)} folder chung")
+
+
 def restore_options(options):
     checkpoint = checkpoint_path(DATA, options.output.resolve())
     settings = json.loads(checkpoint.read_text(encoding="utf-8"))["settings"]
+    options.no_content = settings.get("no_content", False)
     options.raw_root = Path(settings["raw_root"])
     options.template = Path(settings["source"]) if settings["source_mode"] == "template" else None
     options.manifest = Path(settings["source"]) if settings["source_mode"] == "manifest" else None
@@ -846,6 +928,12 @@ def restore_options(options):
         options.llm_model = settings["llm_model"]
         options.llm_limit = settings["llm_limit"]
     options.aero = settings.get("aero", False)
+    options.pdf_semantic = settings.get("pdf_semantic", False)
+    options.pdf_semantic_mode = settings.get("pdf_semantic_mode", "BALANCED")
+    options.pdf_semantic_model = settings.get("pdf_semantic_model", "qwen3.5:4b")
+    options.pdf_verifier_model = settings.get("pdf_verifier_model", "qwen3.5:9b")
+    options.pdf_no_verify = settings.get("pdf_no_verify", False)
+    options.pdf_retry_failed = settings.get("pdf_retry_failed", False)
     options.font_agents = settings.get("font_agents", False)
     if options.font_agents:
         options.font_model = settings["font_model"]
@@ -865,6 +953,7 @@ def restore_options(options):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-content", action="store_true", help="Giữ template PENDING và bỏ qua bộ đọc nội dung")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--template", type=Path)
     source.add_argument("--manifest", type=Path)
@@ -899,6 +988,21 @@ def main(argv=None):
     parser.add_argument("--llm-model", default="qwen3.5:4b")
     parser.add_argument("--llm-limit", type=int, default=0,
                         help="Hạn mức lượt gọi Ollama mỗi lô (0 = không giới hạn).")
+    parser.add_argument("--pdf-semantic", action="store_true",
+                        help="Bật PDF Semantic Extraction (VLM cục bộ) cho trang scan "
+                             "của PDF trong nhóm lô pdf; trang native text giữ nguyên "
+                             "đường đọc cũ, không OCR trang scan hai lần.")
+    parser.add_argument("--pdf-semantic-mode", default="BALANCED",
+                        choices=("FAST", "BALANCED", "HIGH_ACCURACY"),
+                        help="Độ chính xác trích xuất PDF scan.")
+    parser.add_argument("--pdf-semantic-model", default="qwen3.5:4b",
+                        help="Model VLM đọc trang scan PDF.")
+    parser.add_argument("--pdf-verifier-model", default="qwen3.5:9b",
+                        help="Model kiểm chứng trường critical của PDF scan.")
+    parser.add_argument("--pdf-no-verify", action="store_true",
+                        help="Không kiểm chứng trường critical PDF scan bằng model thứ hai.")
+    parser.add_argument("--pdf-retry-failed", action="store_true",
+                        help="Chạy lại các trang PDF scan FAILED/PARTIAL khi resume.")
     parser.add_argument("--aero", action="store_true",
                         help="Bật OCR engine AERO (V2) cho ảnh và trang PDF cần OCR qua seam compat "
                              "(SILVER_AERO_ENABLED=1 trong subprocess); mặc định TẮT — "
@@ -971,7 +1075,7 @@ def main(argv=None):
             restore_options(options)
         except (OSError, ValueError, KeyError, TypeError) as error:
             parser.error(f"Không đọc được cấu hình job đã lưu: {error}")
-    if not options.raw_root or not (options.template or options.manifest or options.project):
+    if not options.raw_root or not (options.template or options.manifest or options.project or options.no_content):
         parser.error("Cần --raw-root và một trong --template, --manifest hoặc --project.")
     if options.project and not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", options.project):
         parser.error("Mã dự án chỉ dùng chữ thường, số, dấu gạch ngang hoặc gạch dưới.")

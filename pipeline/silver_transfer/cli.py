@@ -10,6 +10,8 @@ import sys
 # những file có trong luồn xử lý `run` của Silver Transfer. Mỗi lệnh con được ánh xạ tới một mô-đun Python và một mô tả ngắn gọn.
 COMMANDS = {
     "images": ("semantic_images", "Describe, embed and search images without OCR"),
+    "pdf-semantic": ("pdf_semantic.pipeline",
+                     "Semantic extraction of scanned PDFs with a local VLM"),
     "fill": ("fill_silver", "Fill a Silver JSONL template from raw files"),
     "finalize": ("silver_finalize", "Audit Silver and export tables to Parquet"),
     "index": ("search_silver", "Build or query keyword and image indexes"),
@@ -22,7 +24,7 @@ COMMANDS = {
 def invoke(command, arguments):
     module_name, _ = COMMANDS[command]
     module = import_module(f".{module_name}", package=__package__)
-    module.main([str(argument) for argument in arguments])
+    return module.main([str(argument) for argument in arguments])
 
 
 def run(argv):
@@ -48,6 +50,15 @@ def run(argv):
                         help="Số đoạn tối đa gửi Ollama; 0 là không giới hạn")
     parser.add_argument("--pause-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--reuse-base", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--pdf-semantic", action="store_true",
+                        help="Đọc trang scan của PDF bằng pipeline VLM semantic "
+                             "(thay cho OCR legacy trên các trang đó)")
+    parser.add_argument("--pdf-semantic-mode", default="BALANCED",
+                        choices=("FAST", "BALANCED", "HIGH_ACCURACY"))
+    parser.add_argument("--pdf-semantic-model", default="qwen3.5:4b")
+    parser.add_argument("--pdf-verifier-model", default="qwen3.5:9b")
+    parser.add_argument("--pdf-no-verify", action="store_true",
+                        help="Không kiểm chứng trường critical bằng model thứ hai")
     add_arguments(parser)
     args = parser.parse_args(argv)
     validate_arguments(parser, args)
@@ -77,8 +88,15 @@ def run(argv):
     pause_args = ["--pause-file", args.pause_file] if args.pause_file else []
     reuse_args = ["--reuse-base", args.reuse_base] if args.reuse_base else []
     archive_args = ["--archive-temp-dir", args.archive_temp_dir] if args.archive_temp_dir else []
+    pdf_args = []
+    if args.pdf_semantic:
+        pdf_args = ["--pdf-semantic", "--pdf-semantic-mode", args.pdf_semantic_mode,
+                    "--pdf-semantic-model", args.pdf_semantic_model,
+                    "--pdf-verifier-model", args.pdf_verifier_model]
+        if args.pdf_no_verify:
+            pdf_args.append("--pdf-no-verify")
     invoke("fill", ["--template", template, "--output", base, *raw_args, *ocr_args, *oda_args,
-                    *archive_args, *pause_args, *reuse_args])
+                    *archive_args, *pause_args, *reuse_args, *pdf_args])
     if os.environ.get("SILVER_PROGRESS") == "1":
         print("SILVER_PROGRESS " + json.dumps({"event": "finalize_batch", "path": str(silver)}), flush=True)
 
@@ -154,4 +172,6 @@ def main(argv=None):
     if command == "run":
         run(arguments[1:])
     else:
-        invoke(command, arguments[1:])
+        code = invoke(command, arguments[1:])
+        if code:
+            raise SystemExit(code)

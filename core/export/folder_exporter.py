@@ -7,6 +7,10 @@ import json
 from pathlib import Path, PureWindowsPath
 import re
 import filecmp
+import hashlib
+import unicodedata
+from urllib.parse import unquote, urlsplit
+import shutil
 from tempfile import TemporaryDirectory
 from .jsonl_exporter import read_rows
 from core.processing.image_outputs import batch_lines
@@ -22,6 +26,17 @@ def identity(row):
     return row["document_id"], row["version_id"]
 
 #hàm để xác định loại tệp dựa trên thông tin trong bản ghi và nhóm xử lý. Nó kiểm tra các điều kiện khác nhau để phân loại tệp thành các loại như "anh_ocr", "excel", "van_ban", hoặc dựa trên phần mở rộng tệp.
+def extension_kind(name):
+    suffix = PureWindowsPath(name).suffix.lower().removeprefix(".")
+    if not suffix:
+        return "khong_duoi"
+    if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", suffix) and suffix != "khong_duoi":
+        return suffix
+    # Keep uncommon Unicode or unsafe suffixes distinct on Windows.
+    slug = re.sub(r"[^a-z0-9_-]+", "-", suffix).strip("-_")[:20] or "ext"
+    return f"{slug}-{hashlib.sha256(suffix.encode()).hexdigest()[:12]}"
+
+
 def file_kind(record, route):
     if route == "anh-ocr":
         if any((c.get("provenance") or {}).get("stage") == "image_caption"
@@ -108,6 +123,53 @@ def _write_upload(source, target):
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+def project_prefix(record):
+    """Find a named project directory, skipping code ranges such as P100-P051."""
+    for key in ("file_path", "source_path"):
+        value = record.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        if value.lower().startswith(("http://", "https://", "file://")):
+            value = unquote(urlsplit(value).path)
+        for folder in PureWindowsPath(value).parts[:-1]:
+            match = re.fullmatch(r"(P\d{2,6})[\s._-]+(.+)", folder.strip(), re.I)
+            if not match or re.fullmatch(r"P?\d+", match[2], re.I):
+                continue
+            name = unicodedata.normalize("NFC", match[2])
+            slug = re.sub(r"[\W_]+", "-", name).strip("-")
+            if slug:
+                return f"{match[1].upper()}-{slug[:80].rstrip('-')}"
+    return ""
+
+
+def upload_project_name(project, owners, *, hyphenate=True):
+    """Remove the splitter's suffix only at publication, keeping projects separate."""
+    base = re.sub(r"-[0-9a-f]{12}$", "", project)
+    if hyphenate:
+        base = re.sub(r"[-_]+", "-", base).strip("-") or "project"
+    if re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", base, re.I):
+        base = "project-" + base
+    name = base
+    number = 1
+    while owners.setdefault(name, project) != project:
+        number += 1
+        name = f"{base}-{number}"
+    return name
+
+
+def write_combined(root, paths):
+    """Copy the published rows once, outside the upload tree."""
+    target = root / "tong-hop.jsonl"
+    with TemporaryDirectory(dir=root) as tmp:
+        staged = Path(tmp) / target.name
+        with staged.open("wb") as dest:
+            for path in sorted(paths):
+                with (root / "upload_ready" / path).open("rb") as src:
+                    shutil.copyfileobj(src, dest)
+        staged.replace(target)
+    return target
+
+
 class IncrementalExport:
     """Replay completed batches in job order on resume; never append to a published file."""
     def __init__(self, root, limit):
@@ -116,13 +178,33 @@ class IncrementalExport:
         self.seen = set()
         self.numbers = Counter()
         self.owners = {}
+        self.published_paths = set()
+        # Old flat jobs used processing routes; new flat jobs use real extensions.
+        ready = root / "upload_ready"
+        marker = root / ".upload-by-extension"
+        version = marker.read_bytes() if marker.is_file() else None
+        self.named_files = version == b"project-v3"
+        self.with_prefix = self.named_files or version == b"project-v2"
+        self.by_project = self.with_prefix or version == b"project-v1"
+        self.hyphenate = self.by_project or version == b"hyphenated"
+        self.nested = not marker.exists() and any(ready.glob("*/*/*.jsonl"))
+        self.legacy = not marker.exists() and not self.nested and any(ready.glob("*/*.jsonl"))
+        if not self.legacy and not self.nested:
+            root.mkdir(parents=True, exist_ok=True)
+            if not marker.exists():
+                self.by_project = self.hyphenate = self.with_prefix = True
+                self.named_files = True
+                marker.write_bytes(b"project-v3")
+
+    def finish(self):
+        return write_combined(self.root, self.published_paths)
 
     def publish(self, batch):
         manifest = {"layout_version": 2, "batch_size_limit": self.limit, "batches": [batch]}
         return export(self.root, manifest, session=self)
 
 
-def export(root, manifest, selected_group=None, *, session=None):
+def export(root, manifest, selected_group=None, *, session=None, pending_templates=None):
     if manifest.get("layout_version") != 2:
         raise ValueError("Upload export requires a project/upload-time manifest (layout_version 2).")
     limit = manifest["batch_size_limit"]
@@ -146,6 +228,7 @@ def export(root, manifest, selected_group=None, *, session=None):
     seen = set()
     counts = Counter()
     files = {}
+    legacy = session is not None and session.legacy
     upload_folder_owners = session.owners if session else {}
     with TemporaryDirectory(prefix=".silver-export-", dir=root) as staging:
         staged = Path(staging)
@@ -164,6 +247,12 @@ def export(root, manifest, selected_group=None, *, session=None):
             local_time = stamp.astimezone(UPLOAD_ZONE)
             daytime = local_time.strftime("%Y%m%d-%H%M%S")
             upload_project = project.replace('_', '-')
+            if not legacy:
+                display = upload_project_name(project, upload_folder_owners,
+                                              hyphenate=session is None or session.hyphenate)
+                if session and session.nested and display != project and (ready / project).is_dir() and project not in upload_folder_owners:
+                    # An older nested job already published this exact project.
+                    display = project
             if upload_project == "inbox-to-code" or upload_project.startswith("inbox-to-code-"):
                 upload_project = re.sub(r"-[0-9a-f]{12}$", "", upload_project)
             tables = grouped_rows(run / "handoff/tables_manifest.jsonl", "asset_id")
@@ -173,7 +262,14 @@ def export(root, manifest, selected_group=None, *, session=None):
             if any(count > 1 and document in children
                    for document, count in Counter(doc for doc, _ in batch_expected).items()):
                 raise ValueError(f"Archive inventory cannot distinguish versions in {run}")
-            for record in map(json.loads, batch_lines(run / "silver_filled.jsonl")):
+            if pending_templates is not None:
+                template = (pending_templates / batch["template_file"]).resolve()
+                if not template.is_relative_to(pending_templates.resolve()):
+                    raise ValueError("Template escapes split directory.")
+                rows = read_rows(template)
+            else:
+                rows = map(json.loads, batch_lines(run / "silver_filled.jsonl"))
+            for record in rows:
                 record_id = identity(record)
                 if record_id in seen:
                     raise ValueError(f"Duplicate version: {record_id}")
@@ -210,25 +306,54 @@ def export(root, manifest, selected_group=None, *, session=None):
                         append_chunk(record, f"Thông tin trích xuất: {kind}",
                                      json.dumps(entry["metadata"], ensure_ascii=False),
                                      "special_metadata")
-                kind = file_kind(record, route)
+                # Unprocessed images have no OCR outcome. Group by suffix.
+                if legacy:
+                    kind = file_kind(record, "anh" if record.get("status") == "PENDING"
+                                     and route == "anh-ocr" else route)
+                else:
+                    kind = extension_kind(record["file_name"])
                 group = f"{kind}_{daytime}"
-                group_key = project, group
+                prefix_name = project_prefix(record) if session is None or session.with_prefix else ""
+                group_key = project, group, prefix_name
                 number = counts[group_key] // limit + 1
                 if session:
                     number += session.numbers[group_key]
                 target = Path(project) / group / f"{project}_{group}_chunks{number}_silverfill.jsonl"
+                if prefix_name:
+                    target = target.parent / prefix_name / target.name
                 path = staged / target
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with path.open("a", encoding="utf-8", newline="\n") as stream:
                     stream.write(json.dumps(record, ensure_ascii=False) + "\n")
                 counts[group_key] += 1
-                upload_kind = "anh_khong_ocr" if kind == "anh_ko_ocr" else kind
-                upload_folder = f"{upload_project}_{upload_kind}"
-                owner = upload_folder_owners.setdefault(upload_folder, project)
-                if owner != project:
-                    raise ValueError(f"Upload folder name collision: {owner} and {project} -> {upload_folder}")
-                upload_name = f"{upload_project}_chunk{number}_{local_time:%Y%m%d_%H%M%S}.jsonl"
-                files[target] = Path(upload_folder) / upload_name
+                if not legacy:
+                    stem = display
+                    if session is None or session.named_files:
+                        stem = "_".join(part for part in (prefix_name, display, kind) if part)
+                    upload_name = f"{stem}_chunk{number}_{local_time:%Y%m%d_%H%M%S}.jsonl"
+                    folder = (Path(display) / group if session and session.nested
+                              else Path(f"{display}_{kind}"))
+                    if session is None or session.by_project:
+                        parent = display
+                        if prefix_name and not display.startswith(prefix_name.casefold() + "-") and display != prefix_name.casefold():
+                            parent = f"{prefix_name}-{display}"
+                        folder = Path(parent) / folder
+                    files[target] = folder / upload_name
+                else:
+                    upload_kind = "anh_khong_ocr" if kind == "anh_ko_ocr" else kind
+                    # Slug normalization can collapse distinct projects (e.g. a_b and a-b).
+                    # Keep the first published path stable across incremental batches.
+                    prefix = upload_project
+                    upload_folder = f"{prefix}_{upload_kind}"
+                    attempt = 0
+                    while upload_folder_owners.setdefault(upload_folder, project) != project:
+                        key = project if not attempt else f"{project}:{attempt}"
+                        suffix = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+                        prefix = f"{upload_project}-{suffix}"
+                        upload_folder = f"{prefix}_{upload_kind}"
+                        attempt += 1
+                    upload_name = f"{prefix}_chunk{number}_{local_time:%Y%m%d_%H%M%S}.jsonl"
+                    files[target] = Path(upload_folder) / upload_name
             if tables or children or special:
                 raise ValueError(f"Derived records without a matching version in {run}")
         if seen != expected:
@@ -255,11 +380,13 @@ def export(root, manifest, selected_group=None, *, session=None):
             dst.parent.mkdir(parents=True, exist_ok=True)
             src.rename(dst)
         if session:
+            session.published_paths.update(files.values())
             session.seen.update(seen)
             for key, count in counts.items():
                 session.numbers[key] += (count + limit - 1) // limit
             return len(files)
         staged_ready.rename(ready)
+    write_combined(root, files.values())
     print(f"Upload ready: {len(files)} JSONL files, {len(seen)} records at {ready}")
 
 

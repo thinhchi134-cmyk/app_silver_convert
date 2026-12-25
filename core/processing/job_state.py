@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 from uuid import uuid4
 from core.processing.image_outputs import batch_folders, batch_lines
 
@@ -47,9 +48,18 @@ def job_environment(scratch, cache, *, cad_images=None, raw_root=None, ifc_eleme
 
 # lưu thông tin JSON vào file, ghi vào file tạm thời trước và sau đó đổi tên sang file đích để tránh ghi đè không hoàn chỉnh.
 def save_json(path, info):
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
-    temp.replace(path)
+    # Keep the old checkpoint intact even if a Windows sync client holds it open.
+    temp = path.with_name(f".{path.stem}-{uuid4().hex}.tmp")
+    data = json.dumps(info, ensure_ascii=False, indent=2)
+    temp.write_text(data, encoding="utf-8")
+    for attempt in range(10):
+        try:
+            temp.replace(path)
+            return
+        except OSError as error:
+            if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 9:
+                raise
+            time.sleep(min(0.05 * 2**attempt, 1.0))
 #chạy một lệnh con với các đối số args, ghi đầu ra vào log và in ra màn hình. Nếu lệnh trả về mã lỗi khác 0, ném ngoại lệ CalledProcessError.
 def run_command(args, log, *, cwd=None):
     root = str(Path(__file__).resolve().parents[2])
@@ -130,7 +140,7 @@ def retain_partial(output, directory):
 
 # ghi lại một sự kiện với dấu thời gian UTC, in ra màn hình và ghi vào log.
 def log_event(log, message):
-    line = f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {message}"
+    line = f"{datetime.now(timezone(timedelta(hours=7))).isoformat(timespec='seconds')} {message}"
     print(line, flush=True)
     log.write(line + "\n")
     log.flush()

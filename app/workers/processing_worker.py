@@ -46,17 +46,20 @@ class ProcessingWorker(QObject):
               vlm=False, vlm_model="", vlm_limit=30, archive_temp_dir=None, test_limit=None,
               cad_images_dir=None, export_ifc_elements=False, cad_unicode_debug=False,
               verify_source=False, proposed_labels=False, agents=None, agent_model="", agent_limit=500,
-              llm_diacritic=False, llm_model="", llm_limit=0,
-              aero=False,
+          llm_diacritic=False, llm_model="", llm_limit=0,
+          aero=False, pdf_semantic=False,
               font_agents=False, font_model="",
               file_describe=False, describe_model="", similar_files=False,
-              semantic_review=False, semantic_model=""):
+              semantic_review=False, semantic_model="", no_content=False):
         args = [
             "-u", "-m", "core.processing.pipeline",
             "--raw-root", str(raw_root),
             "--output", str(output), "--ocr-device", device,
         ]
-        args.extend(["--template", str(template)] if template else ["--project", project])
+        if template or project:
+            args.extend(["--template", str(template)] if template else ["--project", project])
+        if no_content:
+            args.append("--no-content")
         if test_limit is not None:
             args.extend(["--test-limit", str(test_limit)])
         if oda:
@@ -91,6 +94,8 @@ class ProcessingWorker(QObject):
                 args.extend(["--llm-limit", str(llm_limit)])
         if aero:
             args.append("--aero")
+        if pdf_semantic:
+            args.append("--pdf-semantic")
         if font_agents:
             args.append("--font-agents")
             if font_model:

@@ -218,7 +218,7 @@ class Harness:
                 for event in self.events if event["event"] == "batch_processing"}
 
     def upload_files(self, kind):
-        folder = self.output / "upload_ready" / f"{PROJECT}_{kind}"
+        folder = self.output / "upload_ready" / PROJECT / f"{PROJECT}_{kind}"
         return sorted(folder.glob("*.jsonl")) if folder.is_dir() else []
 
     def upload_doc(self, path):
@@ -288,18 +288,50 @@ class PrioritySchedulerTests(unittest.TestCase):
         self.assertEqual(h.state()["publish_order"],
                          [batch_id_for("chunk-002"), batch_id_for("chunk-003"),
                           batch_id_for("chunk-001")])
-        # Route "van-ban" ⇒ mọi tệp mang kind van_ban ⇒ một nhóm chunk duy nhất,
-        # đánh số theo thứ tự publish (nhẹ trước, nặng sau).
-        files = h.upload_files("van_ban")
+        # Independent chunk numbers per extension.
+        files = h.upload_files("txt")
         self.assertEqual([path.name for path in files], [
-            f"{PROJECT}_chunk1_{LOCAL_DAYTIME}.jsonl",
-            f"{PROJECT}_chunk2_{LOCAL_DAYTIME}.jsonl",
-            f"{PROJECT}_chunk3_{LOCAL_DAYTIME}.jsonl"])
+            f"{PROJECT}_txt_chunk1_{LOCAL_DAYTIME}.jsonl",
+            f"{PROJECT}_txt_chunk2_{LOCAL_DAYTIME}.jsonl"])
         self.assertEqual(h.upload_doc(files[0]), "tai-lieu-002")  # chunk1 = lô nhẹ đầu
         self.assertEqual(h.upload_doc(files[1]), "tai-lieu-003")
-        self.assertEqual(h.upload_doc(files[2]), "tai-lieu-001")  # lô nặng publish sau
+        self.assertEqual(h.upload_doc(h.upload_files("pdf")[0]), "tai-lieu-001")  # lô nặng publish sau
 
     # ------------------------------------------------------ pause & resume
+    def test_resume_after_publish_before_checkpoint_replace(self):
+        h = self.h
+        h.add_batch("chunk-001", [("tai-lieu/a.txt", "txt", 0)])
+        h.add_batch("chunk-002", [("tai-lieu/b.txt", "txt", 0)])
+        h.hooks["chunk-001"] = lambda harness, out, template: (
+            harness.output / PAUSE_REQUEST).touch()
+        self.assertEqual(h.run(), PAUSED_EXIT_CODE)
+        state = h.state()
+        state.update(status="running", completed_batches=[])
+        h.checkpoint.write_text(json.dumps(state), encoding="utf-8")
+        (h.output / PAUSE_REQUEST).unlink(missing_ok=True)
+        self.assertEqual(h.run(resume=True), 0)
+        self.assertEqual(h.calls, ["chunk-001", "chunk-002"])
+        self.assertEqual(len(h.upload_files("txt")), 2)
+        self.assertEqual(h.state()["completed_batches"], h.state()["publish_order"])
+
+    def test_retry_locked_checkpoint(self):
+        from unittest.mock import patch
+        from core.processing.job_state import save_json
+        path = self.h.output / "checkpoint.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        save_json(path, {"count": 259})
+        replace = Path.replace
+        def locked_once(src, dst):
+            if move.call_count == 1:
+                self.assertEqual(json.loads(dst.read_text())["count"], 259)
+                error = PermissionError("busy")
+                error.winerror = 5
+                raise error
+            return replace(src, dst)
+        with patch.object(Path, "replace", autospec=True, side_effect=locked_once) as move:
+            save_json(path, {"count": 260})
+        self.assertEqual(json.loads(path.read_text())["count"], 260)
+
     def test_pause_resume_keeps_order_without_duplicates(self):
         h = self.h
         h.add_batch("chunk-001", [("tai-lieu/a.txt", "txt", 0)])
@@ -316,7 +348,7 @@ class PrioritySchedulerTests(unittest.TestCase):
         self.assertEqual(state["publish_order"],
                          [batch_id_for("chunk-001"), batch_id_for("chunk-002")])
         # upload_ready có SỚM các lô nhẹ trước khi chạy lô nặng
-        self.assertEqual(len(h.upload_files("van_ban")), 2)
+        self.assertEqual(len(h.upload_files("txt")), 2)
         queue = h.queue()
         try:
             self.assertEqual(h.row(queue, "tai-lieu-001")["status"], "COMPLETED")
@@ -335,11 +367,11 @@ class PrioritySchedulerTests(unittest.TestCase):
                          [batch_id_for(chunk) for chunk in
                           ("chunk-001", "chunk-002", "chunk-003")])
         # resume phát lại đúng thứ tự: không sinh chunk trùng cho lô đã publish
-        files = h.upload_files("van_ban")
-        self.assertEqual(len(files), 3)
+        files = h.upload_files("txt")
+        self.assertEqual(len(files), 2)
         self.assertEqual(h.upload_doc(files[0]), "tai-lieu-001")
         self.assertEqual(h.upload_doc(files[1]), "tai-lieu-002")
-        self.assertEqual(h.upload_doc(files[2]), "tai-lieu-003")  # lô nặng sau cùng
+        self.assertEqual(h.upload_doc(h.upload_files("pdf")[0]), "tai-lieu-003")  # lô nặng sau cùng
         rows = (h.job_dir / "output.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(rows), 3)
 
@@ -384,7 +416,7 @@ class PrioritySchedulerTests(unittest.TestCase):
         # summarize_errors ghi vào thư mục job (tham số đầu là `job`), không phải output
         errors = (h.job_dir / "errors.jsonl").read_text(encoding="utf-8")
         self.assertIn("BATCH_FAILED", errors)
-        self.assertEqual(len(h.upload_files("van_ban")), 2)  # chỉ lô đạt được mới publish
+        self.assertEqual(len(h.upload_files("txt")), 2)  # chỉ lô đạt được mới publish
 
     def test_non_retryable_error_fails_immediately(self):
         h = self.h

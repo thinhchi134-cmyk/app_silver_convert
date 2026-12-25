@@ -28,6 +28,56 @@ class IncrementalUploadTests(unittest.TestCase):
                     output_dir=directory, uploaded_at="2026-12-22T02:23:30Z",
                     record_count=1, records=[ids])
 
+    def test_project_from_template_path_separates_one_batch(self):
+        batch = self.batch(1)
+        batch["project"] = "00-thong-tin-du-an"
+        path = self.root / batch["output_dir"] / "silver_filled.jsonl"
+        first = json.loads(path.read_bytes())
+        first["file_path"] = r"\\server\share\Project\P100-P051\P100-Hoa Binh Complex\00. Thong tin du an\scan.pdf"
+        ids = dict(document_id="d2", version_id="v2")
+        second = dict(first, **ids, status="PENDING", chunks=[],
+                      file_path="https://example.org/Project/P101-Site%20B/docs/scan.pdf")
+        batch["records"].append(ids)
+        batch["record_count"] = 2
+        path.write_text(json.dumps(first)+"\n"+json.dumps(second)+"\n", encoding="utf8")
+        session = IncrementalExport(self.root, 5000)
+        session.publish(batch)
+        for prefix, row in [("P100-Hoa-Binh-Complex", first), ("P101-Site-B", second)]:
+            folder = self.ready / f"{prefix}-00-thong-tin-du-an" / "00-thong-tin-du-an_pdf"
+            file, = folder.glob(f"{prefix}_00-thong-tin-du-an_pdf_chunk1_*.jsonl")
+            self.assertEqual(json.loads(file.read_bytes())["file_path"], row["file_path"])
+
+    def test_vietnam_time_rolls_over_to_next_day(self):
+        batch = self.batch(1)
+        batch["uploaded_at"] = "2026-12-31T18:23:30Z"
+        IncrementalExport(self.root, 5000).publish(batch)
+        self.assertTrue((self.ready / "project" / "project_pdf"
+                         / "project_pdf_chunk1_20270101_012330.jsonl").is_file())
+
+    def test_display_names_hide_hash_and_keep_distinct_projects_on_replay(self):
+        batches = [self.batch(i) for i in (1, 2)]
+        for batch, suffix in zip(batches, ("ecd88b2850d0", "3235fff879ea")):
+            batch["project"] = "01-site-a-" + suffix
+        for _ in range(2):
+            session = IncrementalExport(self.root, 5000)
+            for batch in batches:
+                session.publish(batch)
+        session.finish()
+        self.assertEqual(len((self.root / "tong-hop.jsonl").read_bytes().splitlines()), 2)
+        self.assertEqual({p.name for p in self.ready.iterdir()}, {"01-site-a", "01-site-a-2"})
+        for i, name in enumerate(("01-site-a", "01-site-a-2"), 1):
+            file = self.ready / name / f"{name}_pdf" / f"{name}_pdf_chunk1_20261222_092330.jsonl"
+            self.assertEqual(json.loads(file.read_bytes())["document_id"], f"d{i}")
+
+    def test_existing_flat_job_does_not_mix_layouts_on_resume(self):
+        batch = self.batch(1)
+        legacy = self.ready / "project_pdf"
+        legacy.mkdir(parents=True)
+        (legacy / "earlier.jsonl").touch()
+        IncrementalExport(self.root, 5000).publish(batch)
+        self.assertTrue((legacy / "project_chunk1_20261222_092330.jsonl").is_file())
+        self.assertFalse((self.ready / "project").exists())
+
     def test_publish_then_resume_missing_and_existing_files(self):
         first, second = self.batch(1), self.batch(2)
         session = IncrementalExport(self.root, 5000)

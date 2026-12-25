@@ -38,11 +38,84 @@ class CaptionHintTests(unittest.TestCase):
                 app.describe_with_context(row, object(), path, root, metadata, "4b", None)
             prompt = request.call_args_list[0].args[2]
             hints = json.loads(prompt.splitlines()[-1])
-            self.assertEqual(hints, {"folders": ["Viet Capital Center"], "floor": "Tang-03"})
+            self.assertEqual(hints, {"folders": ["Viet Capital Center"], "floor": "Tang-03", "project_name": "Viet Capital Center"})
             for call in request.call_args_list[1:]:
                 self.assertNotIn("Tang-03", call.args[2])
             self.assertTrue(row["requires_review"])
 
+
+    def test_original_server_folder(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            photo = root / "a.jpg"
+            photo.touch()
+            row = dict(source_path="a.jpg", file_name="a.jpg", provenance={}, description="Mặt nước.")
+            context.attach(row, photo, root, {"a.jpg": {
+                "file_path": "//server/files/Project/P100-P051/P100-Hoa Binh Complex/180118_Ho boi khu B/a.jpg"}})
+            context.combine(row, "model")
+            self.assertEqual(row["description"], "Mặt nước. Ảnh thuộc hồ sơ hồ bơi khu B của dự án Hoa Binh Complex (P100).")
+            self.assertEqual(row["metadata"]["sources"]["project_name"], "file_path")
+            self.assertNotIn("server", row["description"])
+
+    def test_link_and_manifest(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            photo = root / "b.jpg"
+            photo.touch()
+            row = dict(source_path="b.jpg", file_name="b.jpg", provenance={}, description="Ảnh.",
+                       folder_hint="https://example.org/Forms/view.aspx?id=%2FP100-Hoa%20Binh%20Complex%2F160402_Hinh%20anh%20san%20tang%205%20khu%20B&token=private")
+            context.attach(row, photo, root, {"b.jpg": {"metadata":{"floor":"6"}}})
+            context.combine(row, "model")
+            self.assertIn("sàn tầng 6 khu B", row["description"])
+            self.assertEqual(row["metadata"]["project_code"], "P100")
+            self.assertTrue(row["requires_review"])
+            self.assertNotIn("private", json.dumps(row))
+
+    def test_work_item_check_adds_without_replacing(self):
+        row = sample()
+        row["work_item"] = "hồ bơi"
+        before = row["visual_sentences"].copy()
+        with patch.object(obs, "request", return_value=dict(visible=False)):
+            obs.inspect_work_item(row, object(), "9b")
+        self.assertEqual(before, row["visual_sentences"])
+        with patch.object(obs, "request", return_value=dict(visible=True,
+                value="hồ bơi có thang inox", evidence="bậc thang cong sát thành bể bên phải")):
+            obs.inspect_work_item(row, object(), "9b")
+        self.assertEqual(row["visual_sentences"][:-1], before)
+        self.assertIn("thang inox", row["visual_sentences"][-1])
+
+    def test_capture_templates(self):
+        self.assertEqual(context.camera_name("SONY", "Xperia M2"), "SONY Xperia M2")
+        self.assertEqual(context.camera_name("Canon", "Canon EOS R"), "Canon EOS R")
+        self.assertEqual(context.source_caption(dict(camera="Canon EOS R")), "Ảnh được chụp bằng Canon EOS R.")
+        self.assertEqual(context.source_caption(dict(exif_artist="Studio A")), "EXIF ghi nhận tác giả là Studio A.")
+        self.assertEqual(context.source_caption(dict(uploaded_by="B", modified_at="2026-01-01")), "")
+        self.assertEqual(context.source_caption(dict(uploaded_at="2026-01-01")), "Ảnh được tải lên ngày 01/01/2026.")
+
+    def test_capture_with_exif_and_upload(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "a.jpg"
+            exif = Image.Exif()
+            exif[271], exif[272], exif[315] = "SONY", "Xperia M2", "Studio"
+            Image.new("RGB", (8, 8)).save(path, exif=exif)
+            _, info = app.inspect_image(path)
+            row = dict(info, provenance={}, source_path="a.jpg", file_name="a.jpg", description="Ảnh mẫu.")
+            context.attach(row, path, root, {"a.jpg": dict(photographer="Nguyễn A", uploaded_by="B",
+                           uploaded_at="2026-12-22T09:30:45+07:00")})
+            context.combine(row, "local")
+            self.assertEqual(row["description"], "Ảnh mẫu. Nguyễn A chụp ảnh bằng SONY Xperia M2. "
+                             "Ảnh được tải lên lúc 09:30:45 (UTC+07:00) ngày 22/12/2026.")
+            self.assertEqual(row["metadata"]["sources"]["camera"], "exif")
+            self.assertEqual(row["metadata"]["photographer"], "Nguyễn A")
+            self.assertEqual(row["metadata"]["exif_artist"], "Studio")
+            self.assertEqual(row["metadata"]["uploaded_by"], "B")
+            self.assertEqual(row["search_text"], row["description"])
+            for reason in ("run_start", "fallback"):
+                blank = dict(provenance={}, source_path="a.jpg", file_name="a.jpg")
+                context.attach(blank, path, root, {"a.jpg": dict(uploaded_at="2026-12-23T00:00:00Z",
+                               uploaded_at_source=reason)})
+                self.assertIsNone(blank["uploaded_at"])
 
 class Fake:
     vision = ()
@@ -182,9 +255,11 @@ class ImageTests(unittest.TestCase):
             self.assertEqual(row["parent_folder"], "160104")
             with patch.object(context, "choose_lead", return_value=1) as ai:
                 context.combine(row, "local")
-            self.assertEqual(ai.call_args.args[1]["uploaded_by"], "Nguyễn A")
+            self.assertNotIn("uploaded_by", ai.call_args.args[1])
             self.assertTrue(row["description"].startswith("B. A. Khu vực trong ảnh có thể đang ở giai đoạn thi công kết cấu (thi công sàn)."))
-            self.assertIn("Người tải lên: Nguyễn A", row["description"])
+            self.assertNotIn("Nguyễn A", row["description"])
+            self.assertEqual(row["metadata"]["uploaded_by"], "Nguyễn A")
+            self.assertIn("hồ sơ dự án Demo", row["description"])
             self.assertEqual(row["search_text"], row["description"])
             self.assertIsNone(row["photographer"])
             self.assertNotIn(str(root), row["description"])
@@ -312,7 +387,7 @@ class ImageTests(unittest.TestCase):
         with patch.object(app, "describe", return_value=sample()), self.assertRaises(SystemExit):
             app.build(args, Fake())
         a, b, c = map(json.loads, out.read_text(encoding="utf8").splitlines())
-        self.assertEqual(set(a), {"id", "source_path", "description", "tools"})
+        self.assertEqual(set(a), {"id", "source_path", "description", "tools", "metadata"})
         self.assertEqual(a["tools"]["vision"], "test")
         args.collection = out
         a, b = app.collection_rows(args)
@@ -326,7 +401,7 @@ class ImageTests(unittest.TestCase):
         query = argparse.Namespace(store=args.store, collection=out, image=root / "a.png", k=1, where=["category=other"])
         with redirect_stdout(io.StringIO()) as output:
             app.search(query, Fake())
-        self.assertTrue(output.getvalue().startswith("a.png\tẢnh thể hiện ngôi nhà mái đỏ. Tệp: a.png"))
+        self.assertTrue(output.getvalue().startswith("a.png\tẢnh thể hiện ngôi nhà mái đỏ."))
         query.image = None
         query.text = "nhà"
         with patch.object(app, "text_feature", return_value=np.array([1., 0.])), redirect_stdout(io.StringIO()) as output:

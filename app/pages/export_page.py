@@ -63,6 +63,9 @@ class ExportPage(Page):
         self.open_button = QPushButton("Mở kết quả")
         self.open_button.setEnabled(False)
         self.open_button.clicked.connect(self.open_result)
+        self.open_combined = QPushButton("Mở file tổng")
+        self.open_combined.setEnabled(False)
+        self.open_combined.clicked.connect(self.open_combined_file)
         self.open_cad_images = QPushButton("Mở ảnh CAD / proxy")
         self.open_cad_images.setEnabled(False)
         self.open_cad_images.clicked.connect(self.open_cad_images_folder)
@@ -76,6 +79,7 @@ class ExportPage(Page):
         actions.addWidget(self.open_errors)
         actions.addWidget(self.open_cad_images)
         actions.addWidget(self.open_button)
+        actions.addWidget(self.open_combined)
         actions.addWidget(select_job)
         actions.addWidget(self.retry_zip)
         self.content.addLayout(actions)
@@ -84,6 +88,7 @@ class ExportPage(Page):
         self.output = directory
         self.status.setText(message)
         self.open_button.setEnabled(directory is not None and directory.is_dir())
+        self.open_combined.setEnabled(directory is not None and (directory / "tong-hop.jsonl").is_file())
         self.load_cad_images_location(directory)
         self.load_review(directory)
         self.load_zip_review(directory)
@@ -178,6 +183,9 @@ class ExportPage(Page):
     def open_error_report(self):
         if self.error_report:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.error_report)))
+
+    def open_combined_file(self):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.output / "tong-hop.jsonl")))
 
     def open_result(self):
         ready = self.output / "upload_ready"

@@ -1,6 +1,7 @@
 """Gọi VLM qua Ollama trên máy chạy Silver."""
 
 import json
+from core.ai.llm_policy import require_llm
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 DEFAULT_MODEL = "qwen3.5:4b"
@@ -19,6 +20,7 @@ class OllamaClient:
         self.opener = build_opener(ProxyHandler({}), LocalOnly())
         # Kiểm tra model local và khả năng của nó.
     def request(self, path, payload=None, timeout=10):
+        require_llm()
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         request = Request("http://127.0.0.1:11434" + path, data=data, headers={"Content-Type": "application/json"})# up lên server Ollama local trên máy hiện tại.
         with self.opener.open(request, timeout=timeout) as response:

@@ -2,7 +2,9 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 
+from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QStackedWidget,
     QVBoxLayout, QWidget,
 )
@@ -10,9 +12,11 @@ from PySide6.QtWidgets import (
 from app.pages.image_page import ImagePage
 from app.pages.export_page import ExportPage
 from app.pages.input_page import InputPage
+from app.pages.pdf_scan_page import PdfScanPage
 from app.pages.processing_page import ProcessingPage
 from app.pages.source_page import SourcePage
 from app.theme import STYLE
+from core.ai.llm_policy import LLM_ENV, llm_enabled
 from app.workers.processing_worker import ProcessingWorker
 from core.processing.pause import FILE_PAUSE_REQUEST, PAUSE_REQUEST, PAUSED_EXIT_CODE
 from core.processing.job_state import output_folder_name
@@ -22,6 +26,7 @@ from core.processing.job_history import checkpoint_path, find_previous_job
 ROOT = Path(__file__).resolve().parents[1]
 
 class MainWindow(QMainWindow):
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Silver Extract")
@@ -55,6 +60,14 @@ class MainWindow(QMainWindow):
         subtitle.setWordWrap(True)
         navigation.addWidget(title)
         navigation.addWidget(subtitle)
+        self.preferences = QSettings("ACONS", "Silver Extract")
+        self.llm_switch = QCheckBox("Cho phép LLM / VLM")
+        self.llm_switch.setChecked(llm_enabled() and
+                                   self.preferences.value("allow_llm", False, type=bool))
+        self.llm_switch.setToolTip(
+            "Áp dụng cho Ollama, AERO, mô tả ảnh, PDF Scan và Agent. "
+            "Khi tắt, ảnh trong lô chỉ giữ metadata. OCR thường vẫn hoạt động."
+            if llm_enabled() else "Đã khóa bằng SILVER_LLM_ENABLED=0.")
         navigation.addSpacing(16)
         layout.addWidget(sidebar)
 
@@ -64,6 +77,8 @@ class MainWindow(QMainWindow):
 
         self.source_page = SourcePage(lambda: self.show_page(1))
         self.input_page = InputPage(lambda: self.show_page(0), lambda: self.show_page(2), self.source_page.source_path)
+        self.input_page.mode_bar.addWidget(self.llm_switch)
+        self.input_page.mode_bar.addStretch()
         self.processing_page = ProcessingPage(
             lambda: self.show_page(1), lambda: self.show_page(3), self.run, self.resume, self.pause,
             lambda: self.pause(after_file=True), self.abort,
@@ -78,6 +93,7 @@ class MainWindow(QMainWindow):
         self.worker.abort_failed.connect(self.abort_failed)
 
         self.image_page = ImagePage(ROOT, self.input_page.python.text)
+        self.pdf_scan_page = PdfScanPage(ROOT, self.input_page.python.text)
         self.tabs = []
         self.pages = QStackedWidget()
         for index, (name, page) in enumerate((
@@ -86,6 +102,7 @@ class MainWindow(QMainWindow):
             ("Xử lý", self.processing_page),
             ("Xuất kết quả", self.export_page),
             ("Mô tả ảnh", self.image_page),
+            ("PDF Scan", self.pdf_scan_page),
         )):
             button = QPushButton(f"{index + 1:02}   {name}")
             button.setObjectName("step")
@@ -96,9 +113,48 @@ class MainWindow(QMainWindow):
             self.pages.addWidget(page)
         navigation.addStretch()
         body.addWidget(self.pages, 1)
+        self.worker.process.stateChanged.connect(lambda *_: self.input_page.extraction.setEnabled(not self.worker.running))
+        self.llm_switch.toggled.connect(self.change_llm)
+        self.llm_switch.setEnabled(llm_enabled())
+        self.refresh_llm()
         self.show_page(0)
 
+    def change_llm(self, checked):
+        if self.worker.running or self.image_page.running or self.pdf_scan_page.running:
+            self.llm_switch.blockSignals(True)
+            self.llm_switch.setChecked(not checked)
+            self.llm_switch.blockSignals(False)
+            QMessageBox.information(self, "Đang xử lý", "Dừng hoặc chờ job kết thúc trước khi đổi LLM.")
+            return
+        self.preferences.setValue("allow_llm", checked)
+        self.refresh_llm()
+
+    def refresh_llm(self):
+        allowed = self.llm_switch.isChecked() and llm_enabled()
+        for process in (self.worker.process, self.image_page.process, self.pdf_scan_page.process):
+            env = process.processEnvironment()
+            env.insert(LLM_ENV, "1" if allowed else "0")
+            process.setProcessEnvironment(env)
+        for index in range(1, len(self.tabs)):
+            active = index < 4 or allowed
+            self.tabs[index].setEnabled(active)
+            self.pages.widget(index).setEnabled(active)
+        page = self.input_page
+        for box in (page.vlm, page.llm_fix, page.aero, page.pdf_semantic, page.font_fix,
+                    page.file_describe, page.semantic_review, *page.agent_roles.values()):
+            if not allowed:
+                box.setChecked(False)
+            box.setEnabled(allowed)
+        page.agent_button.setEnabled(allowed)
+        page.agent_dialog.setEnabled(allowed)
+        if not allowed and self.pages.currentIndex() >= 4:
+            self.show_page(1)
+
     def show_page(self, index):
+        if index and not self.tabs[index].isEnabled():
+            return
+        if index == 1:
+            self.input_page.source_display.setText(self.source_page.source_path())
         self.pages.setCurrentIndex(index)
         for number, button in enumerate(self.tabs):
             button.setChecked(number == index)
@@ -115,6 +171,8 @@ class MainWindow(QMainWindow):
         output = output.resolve()
         try:
             state = json.loads(checkpoint_path(ROOT / "data", output).read_text(encoding="utf-8"))
+            if state["settings"].get("no_content", False) == self.input_page.extraction.isChecked():
+                raise ValueError("Chọn chế độ trích xuất giống job đã lưu ở bước 02.")
             if state["status"] == "complete":
                 raise ValueError("Job này đã hoàn tất.")
             python = Path(state.get("python") or self.input_page.python.text())
@@ -185,15 +243,18 @@ class MainWindow(QMainWindow):
         project = "extractor-test" if test_limit is not None else self.input_page.project.text().strip()
         source = self.source_page.source_path()
         destination = self.export_page.destination.text()
-        export_cad_images = self.export_page.export_cad_images.isChecked()
+        no_content = not self.input_page.extraction.isChecked()
+        export_cad_images = not no_content and self.export_page.export_cad_images.isChecked()
         cad_images_dir = self.export_page.cad_images_destination.text()
         python = self.input_page.python.text()
         oda = self.input_page.oda.text()
         archive_temp_dir = self.input_page.archive_temp_dir.text()
         tesseract = self.input_page.tesseract.text()
         languages = self.input_page.tesseract_languages.text().strip() or "vie+eng"
+        if no_content:
+            oda = tesseract = archive_temp_dir = ""
         for valid, message in (
-            (Path(template).is_file() if template else bool(project), "Chọn template JSONL hoặc nhập mã dự án để quét."),
+            (Path(template).is_file() if template else bool(project) or no_content, "Chọn template JSONL hoặc nhập mã dự án để quét."),
             (source and Path(source).is_dir(), "Chọn thư mục tài liệu gốc."),
             (destination and not Path(destination).is_file(), "Chọn thư mục lưu kết quả."),
             (not export_cad_images or (cad_images_dir and Path(cad_images_dir).is_dir()), "Chọn thư mục lưu ảnh CAD."),
@@ -209,7 +270,7 @@ class MainWindow(QMainWindow):
         raw_path = Path(source).resolve()
         template_path = Path(template).resolve() if template else None
         previous = find_previous_job(ROOT / "data", raw_path, template_path, project, test_limit=test_limit)
-        if previous:
+        if previous and previous[1].get("settings", {}).get("no_content", False) == no_content:
             folder, state = previous
             dialog = QMessageBox(self)
             dialog.setWindowTitle("Tìm thấy job trước")
@@ -236,7 +297,7 @@ class MainWindow(QMainWindow):
             Path(python).resolve(), template_path, raw_path, self.output,
             self.input_page.device.currentData(), Path(oda).resolve() if oda else None,
             tesseract=Path(tesseract).resolve() if tesseract else None, languages=languages,
-            project=project,
+            project=project, no_content=no_content,
             archive_temp_dir=Path(archive_temp_dir).resolve() if archive_temp_dir else None,
             cad_images_dir=Path(cad_images_dir).resolve() if export_cad_images else None,
             export_ifc_elements=self.export_page.export_ifc_elements.isChecked(),
@@ -246,6 +307,7 @@ class MainWindow(QMainWindow):
             llm_diacritic=self.input_page.llm_fix.isChecked(),
             llm_model=self.input_page.llm_model.text().strip(),
             aero=self.input_page.aero.isChecked(),
+            pdf_semantic=self.input_page.pdf_semantic.isChecked(),
             font_agents=self.input_page.font_fix.isChecked(),
             font_model=self.input_page.font_model.text().strip(),
             file_describe=self.input_page.file_describe.isChecked(),
@@ -341,6 +403,11 @@ class MainWindow(QMainWindow):
         if self.image_page.running:
             self.show_page(4)
             self.image_page.status.setText("Dừng xử lý ảnh hoặc chờ hoàn tất trước khi đóng.")
+            event.ignore()
+            return
+        if self.pdf_scan_page.running:
+            self.show_page(5)
+            self.pdf_scan_page.status.setText("Dừng xử lý PDF hoặc chờ hoàn tất trước khi đóng.")
             event.ignore()
             return
         if self.worker.running:

@@ -170,7 +170,7 @@ class FontRepairTests(unittest.TestCase):
             summary = repair_fonts(silver, report, audit_path=audit)
             self.assertEqual(summary["rejected"], 1)
             chunk = _read_jsonl(silver)[0]["chunks"][0]
-            self.assertEqual(chunk["content"], "mÆt b»ng kÕt cÊu mãng")
+            self.assertEqual(chunk["content"], "mÆt b»ng kÕt cÊu mãng\n[unresolved]")
             self.assertEqual(chunk["provenance"]["needs_review"], "font_unresolved")
             self.assertEqual(chunk["provenance"]["font_unresolved"]["reason"], "residual_legacy")
 
@@ -213,7 +213,7 @@ class FontRepairTests(unittest.TestCase):
             report.write_text(json.dumps(entry, ensure_ascii=False) + "\n", encoding="utf8")
             summary = repair_fonts(silver, report)
             self.assertEqual(summary["skipped"], 1)
-            self.assertEqual(_read_jsonl(silver)[0]["chunks"][0]["content"], "mÆt b»ng kÕt cÊu")
+            self.assertEqual(_read_jsonl(silver)[0]["chunks"][0]["content"], "mÆt b»ng kÕt cÊu\n[unresolved]")
 
     def test_detect_limit_bounds_work(self):
         with TemporaryDirectory() as folder:

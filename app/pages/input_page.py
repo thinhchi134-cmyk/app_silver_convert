@@ -5,7 +5,7 @@ import sys
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QHeaderView, QLabel,
+    QHBoxLayout, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QHeaderView, QLabel,
     QLayout, QLineEdit, QPushButton, QScrollArea, QSpinBox, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -21,6 +21,16 @@ from core.source.template_inventory import summarize_template
 class InputPage(Page):
     def __init__(self, go_back, go_next, source_path):
         super().__init__("Đầu vào")
+        self.source_path = source_path
+        self.source_display = QLineEdit(readOnly=True)
+        self.source_display.setPlaceholderText("Chọn nguồn ở bước 01")
+        self.content.addWidget(self.source_display)
+        self.extraction = QCheckBox("Bật trích xuất nội dung")
+        self.mode_bar = QHBoxLayout()
+        self.mode_bar.addWidget(self.extraction)
+        self.content.addLayout(self.mode_bar)
+        self.extraction.setText("Trích xuất nội dung tệp")
+        self.extraction.setToolTip("Bỏ chọn để giữ template PENDING, chunks rỗng và detail trống. Các bước quản lý lô vẫn hoạt động.")
         self.extension_dialog = QDialog(self)
         self.extension_dialog.setWindowTitle("Thống kê đuôi tệp nguồn")
         self.extension_dialog.resize(740, 480)
@@ -63,6 +73,11 @@ class InputPage(Page):
         self.aero.setToolTip("AERO tự dùng VietOCR cho tiếng Việt và Tesseract cho chữ khác khi có model. "
                              "PDF vẫn ưu tiên chữ có sẵn. Lỗi OCR sẽ tự fallback về legacy. "
                              "Tắt (mặc định) = legacy Tesseract/VietOCR.")
+        self.pdf_semantic = QCheckBox("PDF Semantic Extraction (VLM) cho trang scan của PDF")
+        self.pdf_semantic.setToolTip("Trang scan được đọc ngữ nghĩa bởi Qwen local (Ollama) với document memory, "
+                                     "template trích xuất và verification bằng model thứ hai. "
+                                     "Trang có text gốc giữ nguyên đường đọc cũ và không OCR hai lần. "
+                                     "Cần Ollama đang chạy; xem chi tiết ở trang 06 PDF Scan.")
         self.font_fix = QCheckBox("Agent font: khôi phục chữ hỏng bảng mã cũ (VNI/TCVN3/SHX)")
         self.font_fix.setToolTip("Dò chữ hỏng font từ metadata DWG/PDF và mẫu tự động, rồi khôi phục về Unicode NFC. "
                                  "Chunk không chắc chắn được giữ nguyên và gắn cờ xem lại.")
@@ -158,6 +173,7 @@ class InputPage(Page):
         form.addRow("Ngôn ngữ Tesseract", self.tesseract_languages)
         if os.environ.get("SILVER_BUNDLED_RUNTIME") != "1":
             form.addRow("OCR engine AERO", self.aero)
+        form.addRow(self.pdf_semantic)
         section("AI và tùy chọn bổ sung")
         form.addRow("Ảnh độc lập", QLabel("Tự động tạo mô tả bằng Qwen và SigLIP2 • Không OCR"))
         form.addRow("AI sửa chữ", self.vlm)
@@ -225,7 +241,15 @@ class InputPage(Page):
         body_layout.addWidget(self.preview_status)
         body_layout.addWidget(self.table)
         body_layout.addStretch()
-        self.actions(left=(("Quay lại", go_back),), right=(("Tiếp tục", go_next),))
+        footer = QHBoxLayout()
+        back = QPushButton("←  Quay lại nguồn")
+        back.clicked.connect(go_back)
+        footer.addWidget(back)
+        footer.addStretch()
+        forward = QPushButton("Tiếp tục  →", objectName="run")
+        forward.clicked.connect(go_next)
+        footer.addWidget(forward)
+        self.content.addLayout(footer)
         def show_test_mode(enabled):
             form.setRowVisible(self.test_limit, enabled)
             form.setRowVisible(test_hint, enabled)

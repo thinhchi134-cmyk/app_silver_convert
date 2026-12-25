@@ -3,6 +3,7 @@ import json
 from datetime import datetime
 from pathlib import PurePosixPath
 
+from .image_paths import folder_context, filing_sentence, path_text
 from .caption_profiles import ORDER
 from .construction_phase import render_caption
 
@@ -14,7 +15,7 @@ LABELS = {
     "camera": "Máy ảnh", "uploaded_at": "Tải lên lúc", "uploaded_by": "Người tải lên",
     "modified_at": "Sửa lần cuối",
 }
-EXTRA = ("company_name", "brand_name", "parent_document")
+EXTRA = ("exif_artist", "company_name", "brand_name", "parent_document")
 
 
 def clean(value):
@@ -24,7 +25,7 @@ def clean(value):
 
 
 def key(path):
-    return PurePosixPath(str(path).replace("\\", "/")).as_posix().casefold()
+    return PurePosixPath(path_text(path)).as_posix().casefold()
 
 
 def read_metadata(path):
@@ -56,13 +57,16 @@ def attach(row, path, root, index):
     record = next((index[k] for k in candidates if k in index), None)
     if record is None and index:
         # A manifest may contain a longer server-side path. Never match by basename alone.
-        suffix = "/" + key(path.parent.name + "/" + rel if root.is_file() else rel)
+        suffix = "/" + key(path.parent.name + "/" + rel if "/" not in rel else rel)
         if suffix.count("/") >= 2:
             matches = [v for k, v in index.items() if k.endswith(suffix)]
             if len(matches) == 1:
                 record = matches[0]
     row["metadata_matched"] = record is not None
     record = record or {}
+    nested = record.get("metadata")
+    if isinstance(nested, dict):
+        record = {**nested, **{k: v for k, v in record.items() if v is not None}}
     folder = path.parent.relative_to(root.parent) if root.is_dir() else path.parent
     row.update(parent_folder=path.parent.name,
                folder_path=folder.as_posix() if root.is_dir() else path.parent.name,
@@ -71,7 +75,7 @@ def attach(row, path, root, index):
     sources = row["provenance"]
     for name in ("parent_folder", "folder_path", "file_path", "file_name", "modified_at"):
         sources[name] = "filesystem"
-    for name in ("captured_at", "photographer", "camera"):
+    for name in ("captured_at", "exif_artist", "camera"):
         if row.get(name):
             sources[name] = "exif"
     for name in (*LABELS, *EXTRA):
@@ -79,8 +83,10 @@ def attach(row, path, root, index):
         if name in ("file_name", "folder_path", "modified_at"):
             continue
         value = clean(record.get(name))
-        if not value or (name == "uploaded_at" and
-                         record.get("uploaded_at_source") in ("run_start", "fallback")):
+        if not value or value.casefold() in {"unknown", "null", "none", "n/a", "không rõ"}:
+            continue
+        if name == "uploaded_at" and (record.get("uploaded_at_source") in ("run_start", "fallback")
+                or {"run_start", "fallback"}.intersection(record.get("upload_time_sources") or [])):
             continue
         if name.endswith("_at"):
             try:
@@ -89,7 +95,9 @@ def attach(row, path, root, index):
                 row["requires_review"] = True
                 continue
         row[name] = value
-        sources[name] = "manifest"
+        sources[name] = ("server_override" if name == "uploaded_at" and
+                         record.get("uploaded_at_source") == "server_override" else "manifest")
+    folder_context(row, path, record)
 
 
 def caption_hints(row, path):
@@ -104,13 +112,15 @@ def caption_hints(row, path):
              ("project_name", "project_code", "work_item", "zone", "floor", "parent_document")
              if row.get(name)}
     if folders:
-        hints["folders"] = folders
-    if not path.stem.isdecimal():
+        hints["folders"] = folders[-5:]
+    if not path.stem.isdecimal() and not (len(path.stem) >= 16 and all(c in "0123456789abcdef" for c in path.stem.lower())):
         hints["file_stem"] = path.stem
     return hints
 
 
 def choose_lead(model, context, sentences):
+    from core.ai.llm_policy import require_llm
+    require_llm()
     import requests
     prompt = """Chọn câu quan sát hữu ích nhất cho tìm kiếm theo ngữ cảnh tệp.
 Chỉ chọn chỉ số của câu đã có. Ưu tiên đối tượng cụ thể. Không suy ra nội dung ảnh
@@ -160,9 +170,44 @@ def topic_caption(row, sentences):
     return " ".join(parts)
 
 
+def camera_name(make, model):
+    def valid(value):
+        text = clean(value)
+        return text if text and text.casefold() not in {"unknown", "none", "n/a", "null"} else None
+
+    make, model = valid(make), valid(model)
+    if not make or not model or model.casefold().startswith(make.casefold()):
+        return model or make
+    return f"{make} {model}"
+
+
+def source_caption(row):
+    """Only narrate documented capture and upload facts, never filesystem times."""
+    parts = []
+    person, device = row.get("photographer"), row.get("camera")
+    if person or device:
+        sentence = f"{person} chụp ảnh" if person else "Ảnh được chụp"
+        if device:
+            sentence += f" bằng {device}"
+        parts.append(sentence + ".")
+    if not person and row.get("exif_artist"):
+        parts.append(f"EXIF ghi nhận tác giả là {row['exif_artist']}.")
+    stamp = row.get("uploaded_at")
+    if stamp:
+        when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        time = ""
+        if len(stamp) > 10:
+            time = when.strftime(" lúc %H:%M:%S")
+            if when.tzinfo:
+                offset = when.strftime("%z")
+                time += f" (UTC{offset[:3]}:{offset[3:]})"
+        parts.append(f"Ảnh được tải lên{time} ngày {when:%d/%m/%Y}.")
+    return " ".join(parts)
+
+
 def combine(row, model):
-    context = {name: row[name] for name in LABELS if row.get(name)}
-    row["visual_description"] = row["description"]
+    context = {name: row[name] for name in ("project_name", "project_code", "work_item",
+               "floor", "zone", "parent_document") if row.get(name)}
     sentences = list(row.get("visual_sentences", []))
     if len(sentences) > 1:
         try:
@@ -177,12 +222,14 @@ def combine(row, model):
             row["requires_review"] = True
     if sentences:
         row["description"] = topic_caption(row, sentences)
-    parts = []
-    for name, value in context.items():
-        label = LABELS[name]
-        if name == "photographer" and row["provenance"].get(name) == "exif":
-            label = "Tác giả EXIF"
-        parts.append(f"{label}: {value}")
-    row["description"] += " " + ". ".join(parts) + "."
+    row["visual_description"] = row["description"]
+    filing = filing_sentence(row)
+    if filing:
+        row["description"] += " " + filing
+    source = source_caption(row)
+    if source:
+        row["description"] += " " + source
     row["search_text"] = row["description"]
-
+    values = {k: row[k] for k in (*LABELS, *EXTRA, "parent_folder") if row.get(k)}
+    row["metadata"] = {**values, "sources": {k: row["provenance"][k] for k in values
+                                             if k in row.get("provenance", {})}}

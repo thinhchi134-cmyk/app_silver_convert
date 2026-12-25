@@ -45,9 +45,11 @@ packages = [
     "silver_transfer", "core", "core.ai", "core.source", "core.readers", "core.ocr", "core.aero",
     "core.converters", "core.converters.archives", "core.converters.cad",
     "core.converters.svg", "core.converters.revit", "core.export", "core.processing",
+    "silver_transfer.pdf_semantic",
 ]
 package-dir = {core = "../core"}
 
 [tool.setuptools.package-data]
 "silver_transfer" = ["templates/*.json"]
+"silver_transfer.pdf_semantic" = ["templates/*.json"]
 "core.processing" = ["correction_dictionary.json"]

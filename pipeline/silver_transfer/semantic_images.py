@@ -18,8 +18,8 @@ from .search_silver import (DEFAULT_MODEL, IMAGE_EXT, device_choice, image_featu
 
 from .caption_profiles import priority_fields
 from .construction_phase import render_caption
-from .image_context import attach, caption_hints, clean, combine, read_metadata
-from .image_observations import RENDERER, describe
+from .image_context import attach, camera_name, caption_hints, clean, combine, read_metadata
+from .image_observations import RENDERER, describe, inspect_work_item
 
 TEXT_MODEL = "intfloat/multilingual-e5-small"
 
@@ -96,8 +96,8 @@ def inspect_image(path):
     gray = image.convert("L")
     pixels = np.asarray(gray.resize((9, 8), Image.Resampling.LANCZOS))
     dhash = np.packbits(pixels[:, 1:] > pixels[:, :-1]).tobytes().hex()
-    return image, {"captured_at": date, "photographer": clean(exif.get(315)),
-                   "camera": clean(exif.get(272)) or clean(exif.get(271)),
+    return image, {"captured_at": date, "exif_artist": clean(exif.get(315)),
+                   "camera": camera_name(exif.get(271), exif.get(272)),
                    "dhash": dhash, "width": image.width, "height": image.height,
                    "image_quality": {"brightness": round(ImageStat.Stat(gray).mean[0], 2),
                                      "contrast": round(ImageStat.Stat(gray).stddev[0], 2)}}
@@ -121,6 +121,8 @@ def caption_tools(row):
         tools["caption_embedding"] = DEFAULT_MODEL
     tools["description"] = RENDERER
     tools["metadata"] = "filesystem + Pillow EXIF" + (" + manifest" if row["metadata_matched"] else "")
+    if row.get("focus_reader"):
+        tools["work_item_check"] = row["focus_reader"]
     if row.get("scene_reader"):
         tools["scene_context"] = row["scene_reader"]
     if row.get("context_model"):
@@ -146,8 +148,11 @@ def fill_image(record, path, root, enc):
     row = dict(info, source_path=rel, file_name=path.name, provenance={}, models=[model])
     describe_with_context(row, image, path, root, {key(rel): record}, model, "qwen3.5:9b")
     rank_caption(row, enc, enc.visual(image))
+    inspect_work_item(row, image, "qwen3.5:9b")
     combine(row, model)
-    record.update(description=row["description"], tools=caption_tools(row),
+    prior = record.get("metadata")
+    metadata = {**prior, **row["metadata"]} if isinstance(prior, dict) else row["metadata"]
+    record.update(description=row["description"], tools=caption_tools(row), metadata=metadata,
                   requires_review=row["requires_review"], page_count=1, content_complete=True,
                   chunks=[{"chunk_no": 1, "page_number": 1, "section_title": "Mô tả ảnh",
                            "content": row["description"], "provenance": {"stage": "image_caption"}}])
@@ -170,7 +175,7 @@ def store_record(db, row):
                        (key, payload, visual, language))
         tools.update(image_embedding=DEFAULT_MODEL, text_embedding=TEXT_MODEL)
     return {"id": key, "source_path": row["source_path"], "description": row["description"],
-            "tools": tools}
+            "tools": tools, "metadata": row["metadata"]}
 
 
 def collection_rows(args):
@@ -191,6 +196,8 @@ def collection_rows(args):
 
 
 def build(args, enc):
+    from core.ai.llm_policy import require_llm
+    require_llm()
     root = args.source.resolve(strict=True)
     paths = [root] if root.is_file() else sorted(
         p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXT)
@@ -227,12 +234,14 @@ def build(args, enc):
                 row["similar_to"] = next((ref for code, ref in fingerprints.items()
                                           if (code ^ fingerprint).bit_count() <= 4), None)
                 row["provenance"] = dict(description=RENDERER, detail="vlm", source_path="filesystem")
+                row["folder_hint"] = os.environ.get("SILVER_IMAGE_FOLDER_HINT")
                 describe_with_context(row, image, path, root, metadata, args.model,
                                       None if args.reviewer == "off" else args.reviewer)
                 if args.metadata and not row["metadata_matched"]:
                     row["requires_review"] = True
                 visual = enc.visual(image)
                 rank_caption(row, enc, visual)
+                inspect_work_item(row, image, args.model if args.reviewer == "off" else args.reviewer)
                 combine(row, args.model)
                 row["chunks"] = [{"content": row["search_text"]}]
                 if db is not None:

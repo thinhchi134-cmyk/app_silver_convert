@@ -48,6 +48,11 @@ class ImagePage(QWidget):
         paths.addWidget(self.browse)
         paths.addWidget(self.folder)
         form.addLayout(paths)
+        self.folder_hint = QLineEdit()
+        self.folder_hint.setClearButtonEnabled(True)
+        self.folder_hint.setPlaceholderText("Link thư mục gốc (tùy chọn) • Đường dẫn server hoặc URL có tên dự án")
+        self.folder_hint.setToolTip("Chỉ đọc thông tin từ đường dẫn. Chọn ảnh hoặc thư mục trên máy ở ô phía trên.")
+        form.addWidget(self.folder_hint)
         meta = QHBoxLayout()
         self.metadata = QLineEdit()
         self.metadata.setClearButtonEnabled(True)
@@ -146,13 +151,16 @@ class ImagePage(QWidget):
         self.busy(True)
         self.progress.setRange(0, 0)
         self.status.setText("Đang khởi động bộ đọc ảnh…")
+        env = self.process.processEnvironment()
+        env.insert("SILVER_IMAGE_FOLDER_HINT", self.folder_hint.text().strip())
+        self.process.setProcessEnvironment(env)
         self.process.start(str(python), ["-u", "-m", "silver_transfer", "images", "build",
                                         str(source), str(self.output), "--reviewer",
                                         "qwen3.5:9b" if self.review.isChecked() else "off",
                                         *(["--metadata", metadata] if metadata else [])])
 
     def busy(self, active):
-        for widget in (self.source, self.metadata, self.pick_meta, self.browse, self.folder, self.review, self.start):
+        for widget in (self.source, self.folder_hint, self.metadata, self.pick_meta, self.browse, self.folder, self.review, self.start):
             widget.setEnabled(not active)
         self.stop.setEnabled(active)
         self.open_file.setEnabled(not active and self.output.is_file())

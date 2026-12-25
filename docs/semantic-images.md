@@ -1,6 +1,6 @@
 # Tạo caption ảnh cho data lake
 
-Mục 05 và lệnh build mặc định xuất JSONL độc lập. Qwen trích quan sát, Python kiểm tra và ghép thành các câu ứng viên. SigLIP2 mã hóa ảnh và từng câu trong cùng không gian vector, sau đó xếp hạng bằng cosine. Tối đa bốn câu được giữ lại. Qwen dùng metadata chọn câu mở đầu trong hai câu dẫn đầu. Metadata và nhận định thi công được ghép sau khi xếp hạng. Điểm tương đồng chỉ phản ánh độ phù hợp, không bảo đảm chi tiết là đúng. Vector chỉ tồn tại trong bộ nhớ khi chạy mặc định.
+Mục 05 và lệnh build mặc định xuất JSONL độc lập. Qwen trích quan sát, Python kiểm tra và ghép thành các câu ứng viên. SigLIP2 mã hóa ảnh và từng câu trong cùng không gian vector, sau đó xếp hạng bằng cosine. Tối đa bốn câu được giữ lại. Qwen dùng metadata chọn câu mở đầu trong hai câu dẫn đầu. Ngữ cảnh hồ sơ và nhận định thi công được ghép sau khi xếp hạng. Điểm tương đồng chỉ phản ánh độ phù hợp, không bảo đảm chi tiết là đúng. Vector chỉ tồn tại trong bộ nhớ khi chạy mặc định.
 
 Nếu cần thử tìm kiếm nội bộ, thêm --index-vectors khi build. Hai lệnh search dưới đây chỉ áp dụng cho bộ dữ liệu đã tạo với tùy chọn đó.
 
@@ -15,7 +15,7 @@ $env:PYTHONUTF8="1"
 .\.venv-gpu\Scripts\python -m silver_transfer images search data/output/demo-new.jsonl --image inputs/vlm-smoke/house.png
 ```
 
-Đầu vào là một ảnh hoặc thư mục JPG, PNG, WebP, BMP, TIFF. Chỉ xử lý khung đầu tiên. Đầu ra phải là file mới. Mỗi ảnh thành công có một dòng gồm id, source_path, description và tools. Với --index-vectors, vector float32 và metadata chi tiết lưu riêng tại data/vectors/images.sqlite3 tính từ thư mục chạy lệnh. Có thể chỉ định cùng đường dẫn --store cho build và search. Khi chuyển máy cần sao chép cả SQLite để tìm kiếm. Dòng status=error giữ lỗi và không được tìm kiếm. Lệnh trả mã 1 nếu có lỗi. Kiểm tra trường error trước khi chạy lại với file mới.
+Đầu vào là một ảnh hoặc thư mục JPG, PNG, WebP, BMP, TIFF. Chỉ xử lý khung đầu tiên. Đầu ra phải là file mới. Mỗi ảnh thành công có một dòng gồm id, source_path, description, metadata và tools. Với --index-vectors, vector float32 và metadata chi tiết lưu riêng tại data/vectors/images.sqlite3 tính từ thư mục chạy lệnh. Có thể chỉ định cùng đường dẫn --store cho build và search. Khi chuyển máy cần sao chép cả SQLite để tìm kiếm. Dòng status=error giữ lỗi và không được tìm kiếm. Lệnh trả mã 1 nếu có lỗi. Kiểm tra trường error trước khi chạy lại với file mới.
 
 Thêm --metadata metadata.json vào lệnh build để gắn thông tin đã biết. Khóa là đường dẫn tương đối dùng dấu /, hoặc tên file nếu đầu vào là một ảnh.
 
@@ -49,7 +49,9 @@ Trong mục 05, chọn ảnh hoặc thư mục. Tên file, thư mục, giờ s�
 
 Nút **Chọn metadata** nhận JSON theo đường dẫn như trên hoặc JSONL như [file mẫu](image-metadata-example.jsonl). Dùng file_path tương đối với thư mục chọn, ví dụ 160104/DSC_0180.JPG khi chọn thư mục chứa 160104. Dùng ngày theo ISO 8601 kèm múi giờ. Trường hỗ trợ gồm project_name, project_code, work_item, zone, floor, uploaded_by, uploaded_at, captured_at và photographer. Dữ liệu được cung cấp ưu tiên hơn EXIF. Không dùng tên người sở hữu trên Windows hoặc thời gian sửa file làm thông tin upload.
 
-Khi có nhiều câu mô tả ảnh, Qwen trên Ollama nhận metadata và chọn câu dẫn. Python chỉ chấp nhận vị trí hợp lệ, ghép nguyên dữ liệu vào caption. Nếu gọi model lỗi thì giữ thứ tự ban đầu. Tên file và metadata không được gửi ở bước nhận diện ảnh. Khi chỉ có một câu thì không cần gọi lại model.
+Từ v10, app tách thông tin kỹ thuật, ngày tháng, người tải và nguồn từng trường vào metadata và metadata.sources. Description và chunks[].content giữ quan sát và thêm một câu về hồ sơ dự án khi có căn cứ. Tên file và thông tin thư mục gợi ý nội dung để quan sát. Nếu hạng mục chưa xuất hiện trong caption, một số nhóm ảnh có thêm lượt kiểm tra trực quan. Kết quả bổ sung sau xếp hạng nên không chiếm chỗ các câu đã chọn.
+
+Mục 05 nhận thêm Link thư mục gốc, dùng kèm ảnh trên máy. Hỗ trợ đường dẫn UNC, đường dẫn đồng bộ và URL có tên thư mục, kể cả tham số id hoặc RootFolder của SharePoint. Không mở liên kết hoặc tải tệp. Với link chỉ có mã chia sẻ, dùng file metadata. Luồng batch tự đọc file_path gốc của bản ghi. Ví dụ P100-P051/P100-Hoa Binh Complex/180118_Ho boi khu B cho mã P100, tên Hoa Binh Complex, hồ bơi khu B. Dải mã và tiền tố ngày không được dùng làm tên dự án hay thời gian chụp. Trường khai báo trong manifest được ưu tiên khi mâu thuẫn. Không xác nhận vị trí thực tế chỉ từ hồ sơ lưu trữ.
 
 
 ## Dự đoán giai đoạn theo khu vực (v6)
@@ -68,5 +70,9 @@ Cả luồng batch và mục 05 dùng chung bộ ghép caption. Chủ đề đ�
 
 ## Thứ tự mô tả cho 15 nhóm ảnh (v8)
 
-Cả pipeline Silver và mục 05 dùng caption_profiles.py. Các nhóm đã biết bắt đầu bằng chủ đề. Với other, chủ thể quan sát được đứng đầu khi có. Thứ tự chọn trường dựa trên nhóm ảnh. Ví dụ, bản vẽ ưu tiên dạng bản vẽ, cấu kiện và cách biểu diễn. Logo ưu tiên biểu tượng, màu chủ đạo và nền. Ảnh lỗi ưu tiên vị trí, dấu hiệu và hình dạng dấu vết. Trường còn trống có thể được đọc bổ sung khi ảnh có ít hơn bốn trường đã kiểm tra, làm tăng thời gian chạy. Các nhận định giai đoạn chỉ áp dụng cho hiện trường thi công. Các thông tin từ metadata vẫn ghép ở cuối.
+Cả pipeline Silver và mục 05 dùng caption_profiles.py. Các nhóm đã biết bắt đầu bằng chủ đề. Với other, chủ thể quan sát được đứng đầu khi có. Thứ tự chọn trường dựa trên nhóm ảnh. Ví dụ, bản vẽ ưu tiên dạng bản vẽ, cấu kiện và cách biểu diễn. Logo ưu tiên biểu tượng, màu chủ đạo và nền. Ảnh lỗi ưu tiên vị trí, dấu hiệu và hình dạng dấu vết. Trường còn trống có thể được đọc bổ sung khi ảnh có ít hơn bốn trường đã kiểm tra, làm tăng thời gian chạy. Các nhận định giai đoạn chỉ áp dụng cho hiện trường thi công. Metadata kỹ thuật được lưu riêng từ v10.
 
+
+## Thông tin chụp và tải ảnh (v11)
+
+Sau câu mô tả hồ sơ, app ghép thêm thông tin đã xác nhận. Mẫu đầy đủ là “Nguyễn A chụp ảnh bằng SONY Xperia M2. Ảnh được tải lên lúc 09:30:45 (UTC+07:00) ngày 22/12/2026.” Khi thiếu tên, câu đầu là “Ảnh được chụp bằng SONY Xperia M2.” Trường Artist chỉ được ghi là tác giả EXIF khi không có photographer. Dùng photographer, camera và uploaded_at trong JSON/JSONL. Không suy ra tên người chụp từ uploaded_by. Giờ máy sửa file và thời điểm chạy batch không dùng làm giờ tải lên. Múi giờ giữ theo dữ liệu đầu vào.

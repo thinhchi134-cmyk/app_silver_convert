@@ -11,6 +11,7 @@ from collections import Counter
 from pathlib import Path, PureWindowsPath
 from .chunking import split_chunks
 from core.processing.filename_normalizer import clean_filename
+from core.ai.llm_policy import llm_enabled
 from core.processing.metadata_extractor import source_hash
 from core.readers.file_type_detector import detect_extension
 from core.readers.registry import IMAGE, SUPPORTED, extract
@@ -50,6 +51,24 @@ def ocr_image_records(template, root, by_name, by_relative):
     return image_rows
 
 
+def _pdf_all_native_text(path) -> bool:
+    """True khi MỌI trang PDF có lớp text dùng được (>= 40 ký tự).
+
+    PDF như vậy không cần VLM: prompt #7 yêu cầu giữ nguyên đường đọc cũ
+    (chất lượng/cấu trúc output legacy) cho PDF native hoàn toàn.
+    """
+    try:
+        import pymupdf
+        doc = pymupdf.open(path)
+        try:
+            return len(doc) > 0 and all(
+                len(page.get_text("text").strip()) >= 40 for page in doc)
+        finally:
+            doc.close()
+    except Exception:
+        return False
+
+
 def main(argv=None):
     from .ocr import add_arguments, open_ocr, validate_arguments
 
@@ -64,13 +83,49 @@ def main(argv=None):
     ap.add_argument('--oda-path', type=Path, help='ODA File Converter for DWG members inside archives')
     ap.add_argument('--archive-temp-dir', type=Path, help='Parent directory for temporary archive extraction')
     ap.add_argument("--image-captions", action="store_true")
+    ap.add_argument("--image-uploaded-at", help=argparse.SUPPRESS)
+    ap.add_argument("--pdf-semantic", action="store_true",
+                    help="Đọc trang scan của PDF bằng pipeline VLM semantic; "
+                         "trang native text giữ nguyên đường đọc cũ")
+    ap.add_argument("--pdf-semantic-mode", default="BALANCED",
+                    choices=("FAST", "BALANCED", "HIGH_ACCURACY"))
+    ap.add_argument("--pdf-semantic-model", default="qwen3.5:4b")
+    ap.add_argument("--pdf-verifier-model", default="qwen3.5:9b")
+    ap.add_argument("--pdf-no-verify", action="store_true")
+    ap.add_argument("--pdf-retry-failed", action="store_true",
+                    help="Chạy lại trang PDF scan FAILED/PARTIAL khi resume.")
+    ap.add_argument("--pdf-ocr-fallback", action="store_true",
+                    help="Tùy chọn: fallback OCR cũ khi PDF semantic FAILED hoàn toàn "
+                         "(mặc định TẮT — PDF scan không tự động OCR).")
     add_arguments(ap)
     ap.set_defaults(ocr=None)
     args=ap.parse_args(argv)
+    if not llm_enabled():
+        args.pdf_semantic = False
+    metadata_images = args.image_captions and not llm_enabled()
+    pdf_semantic_config = None
+    if args.pdf_semantic:
+        from .pdf_semantic import config as pdf_cfg
+        pdf_semantic_config = pdf_cfg.PdfSemanticConfig(
+            mode=args.pdf_semantic_mode, primary_model=args.pdf_semantic_model,
+            verifier_model=args.pdf_verifier_model,
+            use_embeddings=False,
+            # --pdf-no-verify phải thực sự chạm vào pipeline (prompt #14):
+            verify_critical=False if args.pdf_no_verify else None,
+            retry_failed=args.pdf_retry_failed,
+            pause_file=args.pause_file,
+        )
+        if args.image_captions:
+            ap.error("Cannot combine pdf-semantic and image captions")
+        if os.environ.get("SILVER_PROGRESS") == "1":
+            def _pdf_progress(**event):
+                print("SILVER_PROGRESS " + json.dumps(
+                    {"event": "pdf_semantic", **event}, ensure_ascii=False), flush=True)
+            pdf_semantic_config.progress = _pdf_progress
     if not args.image_captions and args.ocr is None:
         args.ocr = "tesseract"
     validate_arguments(ap, args)
-    if args.image_captions:
+    if args.image_captions and not metadata_images:
         if args.ocr:
             ap.error("Cannot combine image captions and OCR")
         from .semantic_images import Encoders, fill_image, RENDERER
@@ -99,7 +154,9 @@ def main(argv=None):
     out.parent.mkdir(parents=True,exist_ok=True)
     counts=Counter(); example=[]
     profile = VERSION + '|metadata-and-text|no-caption'
-    if args.image_captions:
+    if metadata_images:
+        profile = VERSION + "|image-metadata-only"
+    elif args.image_captions:
         profile = VERSION + "|" + RENDERER
     if ocr:
         profile += f'|ocr={args.ocr}|device={args.ocr_device}|confidence={args.ocr_min_confidence}'
@@ -114,7 +171,9 @@ def main(argv=None):
                     print('SILVER_PROGRESS {"event":"file_done"}', flush=True)
                 continue
             previous = saved.get((r["document_id"], r["version_id"]))
-            if args.image_captions and previous and (previous.get("tools") or {}).get("description") != RENDERER:
+            if metadata_images:
+                previous = None
+            elif args.image_captions and previous and (previous.get("tools") or {}).get("description") != RENDERER:
                 previous = None
             if previous is not None:
                 dest.write(json.dumps(previous, ensure_ascii=False) + "\n")
@@ -156,10 +215,57 @@ def main(argv=None):
                     if args.verify_hash and re.fullmatch(r'[a-fA-F0-9]{64}', expected) and source_hash(p) != expected.lower():
                         status='HASH_MISMATCH'
                         detail='Raw file SHA256 does not match template. Skipped extraction to avoid mixing versions.'
+                    elif metadata_images:
+                        status = "METADATA_ONLY"
+                        detail = "LLM/VLM đang tắt."
+                        r.update(chunks=[], page_count=None, content_complete=False)
                     elif args.image_captions:
+                        if args.image_uploaded_at and not r.get("uploaded_at") and not (
+                                isinstance(r.get("metadata"), dict) and r["metadata"].get("uploaded_at")):
+                            r.update(uploaded_at=args.image_uploaded_at, uploaded_at_source="server_override")
                         fill_image(r, p, root, encoder)
                         status = "SUCCESS"
                         detail = "Mô tả ảnh cần xem lại." if r["requires_review"] else "Mô tả ảnh."
+                    elif args.pdf_semantic and (extension := detect_extension(p)) == '.pdf' \
+                            and not _pdf_all_native_text(p):
+                        # Trang scan đi qua PDF Semantic Extraction; trang native
+                        # text vẫn dùng bộ đọc cũ bên trong pipeline (không OCR hai lần).
+                        # PDF toàn native text bỏ hẳn đường semantic (prompt #7):
+                        # nhánh legacy bên dưới giữ nguyên chất/cấu trúc output cũ.
+                        from .pdf_semantic.fill_adapter import fill_pdf_record
+                        from .pdf_semantic.checkpoint import PausedSignal
+                        try:
+                            chunks,pages,detail,status,complete=fill_pdf_record(
+                                r, p, pdf_semantic_config, root=root,
+                                folder_hint=os.environ.get("SILVER_PDF_FOLDER_HINT", ""))
+                        except PausedSignal as sig:
+                            # Tạm dừng giữa file: ghi record PAUSED một phần nếu
+                            # kịp tổng hợp, rồi thoát theo quy ước exit code batch.
+                            partial = sig.result
+                            if partial is not None:
+                                r['chunks']=split_chunks(partial.chunks)
+                                r['page_count']=partial.page_count
+                                r['content_complete']=False
+                                r['description']=partial.description
+                                r['requires_review']=True
+                                r['status']='PAUSED'
+                                r['detail']=f"Tạm dừng; checkpoint đã lưu để tiếp tục. {partial.detail}"
+                                counts['PAUSED'] += 1
+                                dest.write(json.dumps(r,ensure_ascii=False)+'\n')
+                                dest.flush()
+                                if report_progress:
+                                    emit_record("record_written", r, path=out)
+                            raise SystemExit(PAUSED_EXIT_CODE)
+                        if status == "FAILED" and ocr is not None and args.pdf_ocr_fallback:
+                            # Fallback legacy CHỈ khi người dùng bật --pdf-ocr-fallback
+                            # (prompt #7): không bao giờ tự động OCR thay VLM.
+                            fb=extract(p, ocr, detected_extension=extension)
+                            if fb[3] in ("SUCCESS", "PARTIAL"):
+                                chunks,pages,_,status,complete=fb
+                                detail=f"VLM semantic không khả dụng; đã fallback OCR cũ. {fb[2]}"
+                        r['chunks']=split_chunks(chunks)
+                        r['page_count']=pages
+                        r['content_complete']=complete
                     elif (extension := detect_extension(p)) not in SUPPORTED and not (
                         (ocr and extension == '.jfif') or (extension == '.dwg' and extension != p.suffix.casefold())
                     ):

@@ -2,8 +2,9 @@
 hỏng về Unicode NFC, theo đúng trình tự font-only của clean_silver:
 _cad_recover (kèm gợi ý title) -> _source_repair (bảng mã đã xác thực) -> cổng
 _safe_change. Bảo đảm chỉ sửa font/mã hoá, không sửa nội dung: số, mã kỹ thuật
-và số dòng phải bất biến; dấu hiệu hỏng còn sót thì giữ nguyên văn bản cũ và
-đánh dấu font_unresolved để con người review.
+và số dòng phải bất biến; dấu hiệu hỏng còn sót thì giữ nguyên văn bản cũ,
+đánh dấu font_unresolved và ghi marker [unresolved] cuối nội dung chunk
+(quyết định user 25/12/2026) để con người review.
 """
 
 from __future__ import annotations
@@ -142,8 +143,21 @@ def _repair_chunk(chunk, entry, suspect, extension):
     return "accepted", info, candidate
 
 
+_UNRESOLVED_MARKER = "[unresolved]"
+
+
+def _mark_unresolved(chunk):
+    """Quyết định user 25/12/2026: font không sửa được thì ngoài cờ provenance,
+    ghi marker nhìn thấy được ở cuối nội dung chunk. Idempotent — chạy lại
+    không nhân đôi marker."""
+    content = chunk.get("content")
+    if isinstance(content, str) and _UNRESOLVED_MARKER not in content:
+        chunk["content"] = content.rstrip("\n") + "\n" + _UNRESOLVED_MARKER
+
+
 def _apply_chunk(chunk, decision, info, candidate):
-    """Ghi kết quả vào chunk: accepted đổi content, rejected đánh dấu review."""
+    """Ghi kết quả vào chunk: accepted đổi content; rejected/skipped (không
+    sửa được) đánh dấu review + marker [unresolved] cuối nội dung."""
     provenance = chunk.get("provenance")
     if not isinstance(provenance, dict):
         provenance = {}
@@ -169,6 +183,9 @@ def _apply_chunk(chunk, decision, info, candidate):
             "markers": info.get("markers_before", []),
             "residual": info.get("markers_after", []),
         }
+        _mark_unresolved(chunk)
+    elif decision == "skipped":
+        _mark_unresolved(chunk)
     return False
 
 

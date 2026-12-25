@@ -8,7 +8,6 @@ from PySide6.QtWidgets import (
     QHeaderView, QSizePolicy, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from app.components.extension_report import ExtensionReport
 from app.components.file_browser import FileBrowser
 from app.pages import Page
 from core.source.folder_sizes import child_directories, folder_size
@@ -120,9 +119,8 @@ class SourcePage(Page):
         self.folder_timer = QTimer(self, interval=100)
         self.folder_timer.timeout.connect(self.show_folder_results)
         self.destroyed.connect(lambda: self.folder_cancel.set())
-        self.extension_report = ExtensionReport(self.source_path)
-        self.content.addWidget(self.extension_report, 1)
-        next_button = QPushButton("Tiếp tục  →", objectName="run")
+        self.content.addStretch()
+        next_button = QPushButton("Tiếp tục đến bước 02  →", objectName="run")
         next_button.clicked.connect(go_next)
         self.content.addWidget(next_button, alignment=Qt.AlignmentFlag.AlignRight)
 
