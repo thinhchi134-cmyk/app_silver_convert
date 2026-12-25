@@ -8,6 +8,13 @@ from pathlib import Path
 from core.converters.cad.cad_preview import export_preview
 
 VERSION = 'silver-auto-converter-1.0'
+# Yêu cầu user 25/12/2026: block/layout có ít hơn số dòng "nội dung thật" này
+# (tag, ký hiệu, kích thước kiểu '1', '101', 'N') thì bỏ qua khi quét block.
+MIN_BLOCK_CONTENT_LINES = 5
+# ACAD_TABLE: giới hạn mỗi bảng (số dòng / ký tự) và tổng ký tự bảng trong 1 file.
+MAX_TABLE_ROWS = 2000
+MAX_TABLE_CHARS = 30000
+MAX_TABLE_TOTAL_CHARS = 200000
 # TẠO ra các bản vẽ DXF từ DWG và trích xuất dữ liệu từ SVG/DXF, lưu kết quả vào thư mục đầu ra. Ghi nhật ký kết quả vào file JSONL và tóm tắt vào summary.json.
 def records(path):
     with Path(path).open(encoding='utf-8-sig') as f:
@@ -98,6 +105,87 @@ def _font_file(font, drawing_dir):
     return None
 
 
+def _plain_entity_text(ent):
+    """Text thô của một thực thể chữ; None với mọi loại thực thể khác."""
+    kind = ent.dxftype()
+    if kind == "TEXT":
+        return str(ent.dxf.get("text", "") or "")
+    if kind == "MTEXT":
+        try:
+            return ent.plain_text()
+        except Exception:
+            return ""
+    if kind in ("ATTRIB", "ATTDEF"):
+        return str(ent.dxf.get("text", "") or "")
+    return None
+
+
+def _is_meaningful_line(line: str) -> bool:
+    """Dòng 'nội dung thật': >= 3 ký tự và có chữ cái (Unicode) — lọc số
+    kích thước, nhãn ngắn kiểu '1', '101', '5000', 'N', '-', '45°'."""
+    return len(line) >= 3 and any(ch.isalpha() for ch in line)
+
+
+def _entity_tag(ent, code, default=''):
+    """Giá trị tag gốc theo group code. ACAD_TABLE (DXFTagStorage) không được
+    ezdxf nạp đầy namespace thuộc tính gốc (layer/handle), nên đọc trực tiếp
+    xtags — cùng cách ezdxf internals đọc nội dung bảng."""
+    try:
+        for tag in ent.xtags:
+            if tag.code == code:
+                return tag.value
+    except Exception:
+        pass
+    return default
+
+
+def _table_content(ent):
+    """Đọc nội dung ACAD_TABLE qua ezdxf; trả về (các dòng đã dọn, số hàng gốc,
+    số cột gốc, có bị giới hạn không) hoặc None nếu không đọc được.
+
+    Ô được gộp khoảng trắng/thẻ xuống dòng; ô cuối rỗng của mỗi dòng bị bỏ;
+    dòng hoàn toàn rỗng bị bỏ (số hàng trong header vẫn theo mã DXF 91/92).
+    """
+    try:
+        from ezdxf.entities.acad_table import read_acad_table_content
+    except ImportError:
+        return None
+    try:
+        raw_rows = read_acad_table_content(ent) or []
+    except Exception:
+        return None
+    # Số hàng/cột đọc từ xtags giống read_acad_table_content của ezdxf —
+    # namespace thuộc tính có thể không được nạp đầy ở một số file.
+    n_rows = n_cols = 0
+    try:
+        acdb_table = ent.xtags.get_subclass("AcDbTable")
+        n_rows = int(acdb_table.get_first_value(91, 0))
+        n_cols = int(acdb_table.get_first_value(92, 0))
+    except Exception:
+        pass
+    if not n_rows:
+        n_rows = len(raw_rows)
+    rows = []
+    chars = 0
+    truncated = False
+    for raw in raw_rows:
+        if len(rows) >= MAX_TABLE_ROWS:
+            truncated = True
+            break
+        cells = [' '.join(str(cell or '').split()) for cell in raw]
+        while cells and not cells[-1]:
+            cells.pop()
+        if not cells:
+            continue
+        line = ' | '.join(cells)
+        if chars + len(line) + 1 > MAX_TABLE_CHARS:
+            truncated = True
+            break
+        chars += len(line) + 1
+        rows.append(line)
+    return rows, n_rows, n_cols, truncated
+
+
 def dxf_extract(path, *, include_entity_handles=False):
     import ezdxf
     doc=ezdxf.readfile(str(path))
@@ -141,6 +229,34 @@ def dxf_extract(path, *, include_entity_handles=False):
             '_handles': [str(handle or '')], '_parts': [value],
         })
 
+    tables=[];seen_table_handles=set();table_total_chars=0
+
+    def add_table(ent):
+        """Thu thập ACAD_TABLE: khử trùng theo handle, ngân sách ký tự toàn
+        file; bảng không còn dòng nội dung nào thì bỏ qua."""
+        nonlocal table_total_chars
+        handle=str(ent.dxf.get('handle') or _entity_tag(ent, 5, ''))
+        if handle and handle in seen_table_handles:
+            return
+        content=_table_content(ent)
+        if content is None:
+            return
+        rows,n_rows,n_cols,truncated=content
+        if not rows:
+            return
+        header=f'Bảng ACAD_TABLE: {n_rows} hàng × {n_cols} cột.'
+        if truncated:
+            header+=' (bảng quá dài, đã giới hạn)'
+        body=header+'\n'+'\n'.join(rows)
+        if table_total_chars>=MAX_TABLE_TOTAL_CHARS:
+            return
+        body=body[:MAX_TABLE_TOTAL_CHARS-table_total_chars]
+        table_total_chars+=len(body)
+        seen_table_handles.add(handle)
+        layer=str(ent.dxf.get('layer') or _entity_tag(ent, 8, ''))
+        tables.append({'content':body,'layer':layer,
+                       'handle':handle,'rows':n_rows,'columns':n_cols,'truncated':truncated})
+
     for i,ent in enumerate(msp):
         if i>=2000000: raise ValueError('DXF too many entities; capped at 2,000,000')
         typ=ent.dxftype();counts[typ]+=1
@@ -156,12 +272,50 @@ def dxf_extract(path, *, include_entity_handles=False):
             value = ent.plain_text()
             labels.append(value)
             add_text(value, ent.dxf.get('style','Standard'), ent.dxf.get('layer',''), typ, ent.dxf.get('handle'))
+        elif typ=='ACAD_TABLE':
+            add_table(ent)
         elif typ=='INSERT':
             name=ent.dxf.get('name','');blocks.append(name)
             for att in ent.attribs:
                 value = att.dxf.get('text','')
                 labels.append(value)
                 add_text(value, att.dxf.get('style','Standard'), att.dxf.get('layer',''), 'ATTRIB', att.dxf.get('handle'))
+
+    # Lượt 2 (yêu cầu user 25/12/2026): block definition + layout paper space —
+    # khung tiêu đề và nội dung bản vẽ thường nằm trong block, không ở trực
+    # tiếp modelspace. Chỉ giữ block có >= MIN_BLOCK_CONTENT_LINES dòng "nội
+    # dung thật" (đã khử trùng) để lọc block tag/ký hiệu/kích thước; modelspace
+    # đã đi lượt 1 nên bỏ qua ở đây.
+    kept_blocks=[]
+    for block in doc.blocks:
+        name=block.name
+        if name=='*Model_Space':
+            continue
+        is_paper=name.startswith('*Paper_Space')
+        wanted=('TEXT','MTEXT','ATTRIB') if is_paper else ('TEXT','MTEXT','ATTDEF')
+        collected=[];lines=[];seen=set()
+        for ent in block:
+            kind=ent.dxftype()
+            if kind=='ACAD_TABLE':
+                # Bảng thu thập độc lập, không qua bộ lọc dòng "nội dung thật"
+                add_table(ent)
+                continue
+            if kind not in wanted:
+                continue
+            value=_plain_entity_text(ent)
+            if value is None:
+                continue
+            collected.append((ent,value))
+            value=' '.join(value.split())
+            if value and value not in seen:
+                seen.add(value)
+                lines.append(value)
+        meaningful=sum(1 for line in lines if _is_meaningful_line(line))
+        if meaningful < MIN_BLOCK_CONTENT_LINES:
+            continue
+        kept_blocks.append(name)
+        for ent,value in collected:
+            add_text(value, ent.dxf.get('style','Standard'), ent.dxf.get('layer',''), ent.dxftype(), ent.dxf.get('handle'))
 
     text_styles=[]
     # Inventory every style declared in the converted DXF, including styles
@@ -199,7 +353,7 @@ def dxf_extract(path, *, include_entity_handles=False):
         if not include_entity_handles:
             segment.pop('_handles', None)
             segment.pop('_parts', None)
-    meta={'layers':[l.dxf.name for l in doc.layers], 'entity_counts':dict(counts), 'block_names':sorted(set(blocks))[:5000], 'total_entities':sum(counts.values()), 'proxy_entity_count':proxy_entity_count, 'proxy_graphics_count':proxy_graphics_count, 'text_styles':text_styles, 'font_summary':meta_font_summary, 'text_segments':segments}
+    meta={'layers':[l.dxf.name for l in doc.layers], 'entity_counts':dict(counts), 'block_names':sorted(set(blocks))[:5000], 'total_entities':sum(counts.values()), 'proxy_entity_count':proxy_entity_count, 'proxy_graphics_count':proxy_graphics_count, 'text_styles':text_styles, 'font_summary':meta_font_summary, 'block_text_blocks':kept_blocks, 'acad_tables':tables, 'text_segments':segments}
     if all_styles_verified and len(encodings)==1:
         meta['verified_encoding']=next(iter(encodings))
     from core.converters.cad.proxy_inventory import inventory_proxy_classes
@@ -301,6 +455,14 @@ def read_dxf_modelspace(path, *, source_format="DXF", source_name=None):
         f"{source_format} Model Space: {metadata['total_entities']:,} entities, "
         f"{len(metadata['layers']):,} layers, {len(metadata['block_names']):,} block names."
     )
+    kept_blocks = metadata.get("block_text_blocks") or []
+    if kept_blocks:
+        detail += (f" Block text: {len(kept_blocks)} block/layout kept "
+                   f"(>= {MIN_BLOCK_CONTENT_LINES} meaningful lines).")
+    tables = metadata.get("acad_tables") or []
+    if tables:
+        detail += (f" Tables: {len(tables)} ACAD_TABLE extracted "
+                   f"({sum(item.get('rows') or 0 for item in tables)} rows).")
     if metadata.get("proxy_entity_count"):
         detail += (
             f" Proxy entities: {metadata['proxy_entity_count']}; "
@@ -334,6 +496,21 @@ def read_dxf_modelspace(path, *, source_format="DXF", source_name=None):
             "section_title": f"Drawing text | {segment.get('style')} | {segment.get('font') or 'font unspecified'}",
             "page_number": None,
             "provenance": provenance,
+        })
+    for table in tables:
+        chunks.append({
+            "content": table["content"],
+            "section_title": f"Drawing table | ACAD_TABLE | {table.get('layer') or '0'}",
+            "page_number": None,
+            "provenance": {
+                "stage": "cad_dxf",
+                "acad_table": {
+                    "layer": table.get("layer"),
+                    "rows": table.get("rows"),
+                    "columns": table.get("columns"),
+                    "handle": table.get("handle"),
+                },
+            },
         })
     proxy_classes = metadata["proxy_classes"]
     if proxy_classes:
@@ -391,9 +568,11 @@ def main(argv=None):
                     dxf=a.out/'converted_dxf'/f'{uid}.dxf'
                     conv=dwg_convert(src,dxf,oda,timeout=a.timeout)
                     meta,content=dxf_extract(dxf)
-                    # text_segments carry extracted text separately to avoid
-                    # duplicating large content inside results.jsonl metadata.
-                    compact_meta = {key: value for key, value in meta.items() if key != 'text_segments'}
+                    # text_segments/acad_tables carry extracted content
+                    # separately to avoid duplicating large content inside
+                    # results.jsonl metadata.
+                    compact_meta = {key: value for key, value in meta.items()
+                                    if key not in ('text_segments', 'acad_tables')}
                     rec.update(status='SUCCESS',metadata={**compact_meta,**conv},converted_path=str(dxf))
                     if meta.get("proxy_classes"):
                         put(txt, {
@@ -436,6 +615,19 @@ def main(argv=None):
                         if segment.get('legacy_encoding'):
                             item['verified_encoding'] = segment['legacy_encoding']
                         put(txt, item)
+                    for index, table in enumerate(meta.get('acad_tables', []), 1):
+                        if not table.get('content'):
+                            continue
+                        put(txt, {
+                            'document_id':uid,'version_id':row.get('version_id'),
+                            'chunk_id':f'{uid}:dxf:table:{index:06d}','content':table['content'],
+                            'source_path':str(src),
+                            'locator':f"dxf · ACAD_TABLE · layer={table.get('layer') or '0'}",
+                            'acad_table':{
+                                'layer':table.get('layer'),'rows':table.get('rows'),
+                                'columns':table.get('columns'),'handle':table.get('handle'),
+                            },
+                        })
             except Exception as exc:
                 rec.update(status='ERROR',error=f'{type(exc).__name__}: {str(exc)[:500]}')
             counter[rec['status']]+=1
