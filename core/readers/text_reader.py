@@ -4,9 +4,8 @@ from .base_reader import chunk
 
 #đọc những file code bằng cách xác định mã hóa, kiểm tra ký tự điều khiển nhị phân và tạo ra một cụm duy nhất với số đoạn là 1, nhãn là "Source text" và nội dung là văn bản đã trích xuất.
 CODE_EXTENSIONS = {
-    ".lsp", ".f2k", ".e2k", ".js", ".css", ".bat", ".cmd", ".ps1",
+    ".lsp", ".js", ".css", ".bat", ".cmd", ".ps1",
     ".c", ".h", ".cpp", ".cs", ".java", ".ts", ".sh", ".ini", ".cfg",
-    ".$et", ".$2k", ".s2k",
 }
 
 

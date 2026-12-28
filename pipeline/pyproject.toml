@@ -46,6 +46,9 @@ packages = [
     "core.converters", "core.converters.archives", "core.converters.cad",
     "core.converters.svg", "core.converters.revit", "core.export", "core.processing",
     "silver_transfer.pdf_semantic",
+    "silver_transfer.pdf_adaptive",
+    "silver_transfer.word_adaptive",
+    "silver_transfer.text_adaptive",
 ]
 package-dir = {core = "../core"}
 

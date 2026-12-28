@@ -129,6 +129,50 @@ class IncrementalUploadTests(unittest.TestCase):
                 if line.strip()]
         self.assertEqual([row["version_id"] for row in rows], ["v1"])
 
+    def test_partial_batch_drops_derived_entries_of_skipped_records(self):
+        """Case thật lô cad-dwg 28/12: finalize viết special_metadata cho MỌI bản
+        ghi kể cả bản ghi AMBIGUOUS không resolve được, còn publish chỉ chờ các
+        bản ghi đã khớp. Mục dẫn xuất của bản ghi bị bỏ qua phải được loại bỏ,
+        nếu không export sẽ fail sai 'Derived records without a matching version'."""
+        batch = self.batch(1)
+        run = self.root / batch["output_dir"]
+        ambiguous = dict(document_id="d9", version_id="v9", file_name="253.L6.S101.dwg",
+                         status="AMBIGUOUS", chunks=[], content_complete=False,
+                         detail="ambiguous source path: 2 matching raw files; cannot safely choose")
+        with (run / "silver_filled.jsonl").open("a", encoding="utf8") as stream:
+            stream.write("\n" + json.dumps(ambiguous))
+        handoff = run / "handoff"
+        handoff.mkdir()
+        (handoff / "special_metadata.jsonl").write_text(
+            json.dumps(dict(asset_id="v9", kind="unsupported", ext=".dwg",
+                            next_step="CAD extraction required")) + "\n", encoding="utf8")
+        (handoff / "tables_manifest.jsonl").write_text(
+            json.dumps(dict(asset_id="v9", document_id="d9", sheet_name=None,
+                            columns=[], rows=0, empty=True)) + "\n", encoding="utf8")
+        exotic = run / "exotic"
+        exotic.mkdir()
+        (exotic / "archive_children.jsonl").write_text(
+            json.dumps(dict(parent_document_id="d9", name="a.dwg", status="OK", size=1)) + "\n",
+            encoding="utf8")
+        IncrementalExport(self.root, 5000).publish(batch)
+        path, = self.ready.rglob("*.jsonl")
+        rows = [json.loads(line) for line in path.read_text(encoding="utf8").splitlines()
+                if line.strip()]
+        self.assertEqual([row["version_id"] for row in rows], ["v1"])
+
+    def test_derived_entry_for_version_missing_everywhere_still_raises(self):
+        """Mục dẫn xuất trỏ tới version không có trong silver_filled thì vẫn là
+        lỗi thật — fix không được làm yếu kiểm tra này."""
+        batch = self.batch(1)
+        run = self.root / batch["output_dir"]
+        handoff = run / "handoff"
+        handoff.mkdir()
+        (handoff / "special_metadata.jsonl").write_text(
+            json.dumps(dict(asset_id="vX", kind="unsupported")) + "\n", encoding="utf8")
+        with self.assertRaisesRegex(ValueError, "Derived records without a matching version"):
+            IncrementalExport(self.root, 5000).publish(batch)
+        self.assertFalse(self.ready.exists())
+
     def test_unexpected_record_with_content_still_raises(self):
         batch = self.batch(1)
         run = self.root / batch["output_dir"]

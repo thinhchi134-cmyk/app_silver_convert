@@ -1,10 +1,13 @@
 """Nhận diện database theo chữ ký, chỉ đọc và trích xuất khi có reader an toàn."""
 
-from base64 import b64encode
-import json
 import os
+import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 from .base_reader import chunk
 from . import sqlite_reader, text_reader
+from .structured_summary import Summary, TableSummary, MAX_CHARS, MAX_CHUNKS
 
 
 SQLITE_HEADER = b"SQLite format 3\x00"
@@ -119,45 +122,47 @@ def _access_read(path, family):
             path, family,
             "Đã nhận diện Microsoft Access nhưng máy chưa có Access ODBC driver. Cài Microsoft Access Database Engine để đọc bảng.",
         )
+    # ACE can create lock files and does not reliably accept braced DBQ paths.
+    with TemporaryDirectory(prefix="silver_access_") as root:
+        local = Path(root) / ("source.accdb" if "ACE" in family else "source.mdb")
+        shutil.copyfile(path, local)
+        return _access_tables(path, family, pyodbc, driver, local)
+
+
+def _access_tables(path, family, pyodbc, driver, local):
     connection = None
-    chunks = []
-    rows_read = 0
+    out = TableSummary(family)
     try:
-        connection_string = (
-            f"DRIVER={_odbc_value(driver)};DBQ={_odbc_value(path.resolve())};READONLY=TRUE;"
-        )
-        connection = pyodbc.connect(
-            connection_string, timeout=5,
-        )
+        if ";" in str(local):
+            raise ValueError("Thư mục tạm không được chứa dấu chấm phẩy.")
+        connection_string = f"DRIVER={_odbc_value(driver)};DBQ={local};"
+        connection = pyodbc.connect(connection_string, readonly=True, autocommit=True)
         cursor = connection.cursor()
-        tables = sorted(
-            row.table_name for row in cursor.tables(tableType="TABLE")
-            if row.table_name and not row.table_name.casefold().startswith("msys")
-        )
-        for table in tables:
-            columns = [row.column_name for row in cursor.columns(table=table) if row.column_name]
-            if not columns:
+        objects = [(r.table_type, r.table_name) for r in cursor.tables()
+                   if r.table_name and not r.table_name.casefold().startswith(("msys", "usys"))]
+        for kind, table in sorted(objects):
+            if kind != "TABLE":
                 continue
-            chunks.append(chunk(len(chunks) + 1, f"Bảng {table}. Cột: {', '.join(columns)}.", f"Access · {table}"))
-            quoted_table = "[" + table.replace("]", "]]" ) + "]"
-            quoted_columns = ", ".join("[" + name.replace("]", "]]" ) + "]" for name in columns)
-            cursor.execute(f"SELECT {quoted_columns} FROM {quoted_table}")
-            while True:
-                batch = cursor.fetchmany(500)
-                if not batch:
-                    break
-                for row in batch:
-                    value = json.dumps(
-                        dict(zip(columns, row)), ensure_ascii=False,
-                        default=lambda item: {"base64": b64encode(item).decode("ascii")}
-                        if isinstance(item, bytes) else str(item),
-                    )
-                    chunks.append(chunk(len(chunks) + 1, value, f"Access · {table}"))
-                    rows_read += 1
+            try:
+                try:
+                    indexes = [f"Index: {r.index_name} ({r.column_name})"
+                               for r in cursor.statistics(table) if r.index_name and r.column_name]
+                except pyodbc.Error:
+                    indexes = []
+                quoted = "[" + table.replace("]", "]]") + "]"
+                cursor.execute(f"SELECT * FROM {quoted}")
+                columns = [(d[0], getattr(d[1], "__name__", "")) for d in cursor.description]
+                out.table(table, columns, cursor, indexes)
+            except (pyodbc.Error, ValueError, OverflowError) as error:
+                out.failed += 1
+                out.add(table, [f"{table}: {type(error).__name__}"])
+                cursor = connection.cursor()
+        out.add("Access · Đối tượng", (f"{kind}: {table}" for kind, table in objects
+                                      if kind not in ("TABLE", "SYSTEM TABLE")))
     except Exception as error:
         detail = f"Đã nhận diện {family}, nhưng ODBC không đọc được dữ liệu: {type(error).__name__}: {error}"
-        if chunks:
-            return chunks, None, detail, "PARTIAL", False
+        if out.sections:
+            return out.result(detail)
         return _metadata_result(path, family, detail)
     finally:
         if connection is not None:
@@ -166,9 +171,9 @@ def _access_read(path, family):
             except Exception:
                 pass
 
-    if not chunks:
-        return _metadata_result(path, family, "Đã kết nối Access nhưng không tìm thấy bảng dữ liệu người dùng.")
-    return chunks, None, f"{family}: đã đọc {rows_read} dòng từ {len(tables)} bảng.", "PARTIAL", False
+    if not out.sections:
+        return _metadata_result(path, family, "Không tìm thấy bảng dữ liệu người dùng.")
+    return out.finish()
 
 
 def _looks_like_text(path):
@@ -184,7 +189,26 @@ def _looks_like_text(path):
     return printable / len(sample) >= 0.90
 
 
+def _bounded_fallback(result):
+    chunks, pages, detail, status, complete = result
+    if len(chunks) <= MAX_CHUNKS and all(len(c["content"]) <= MAX_CHARS for c in chunks):
+        return result
+    out = Summary()
+    for item in chunks:
+        out.add(item.get("section_title") or "Database", [item["content"]])
+        if out.omitted:
+            break
+    return out.result(detail or "Nội dung từ bộ đọc dự phòng.")
+
+
 def read(path, ext, ocr):
+    result = _read_detected(path, ext, ocr)
+    if ext in {".db", ".sqlite", ".sqlite3", ".mdb", ".accdb"}:
+        return _bounded_fallback(result)
+    return result
+
+
+def _read_detected(path, ext, ocr):
     family = identify(path)
     if family == "SQLite":
         return sqlite_reader.read(path, ext, ocr)
@@ -213,6 +237,10 @@ def read(path, ext, ocr):
         if ext == ".edb":
             from . import etabs_reader
             return etabs_reader.read(path, ext, ocr)
+        from . import technical_readers
+        exported, _ = technical_readers.read_export(path, ext, ocr)
+        if exported:
+            return exported
         return _metadata_result(
             path, f"tệp {ext}",
             f"Chưa nhận diện được database {ext} theo chữ ký đã biết. Cần xác định phần mềm tạo tệp trước khi chọn reader.",

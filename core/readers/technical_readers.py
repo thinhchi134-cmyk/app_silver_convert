@@ -5,7 +5,7 @@ from zipfile import ZipFile, is_zipfile
 
 from xml.etree.ElementTree import ParseError
 
-from . import ifc_reader, pdf_reader, text_reader
+from . import ifc_reader, pdf_reader, structural_model_reader, text_reader
 from .base_reader import chunk
 
 
@@ -24,20 +24,6 @@ EXPORTS = {
 }
 EXTENSIONS = frozenset(EXPORTS)
 CSI_MODELS = frozenset({".edb", ".fdb", ".sdb"})
-ETABS_EXPORT_MARKERS = (b"ETABS", b"PROGRAM CONTROL", b"TABLE:  PROGRAM CONTROL")
-
-
-def _looks_like_etabs_export(path):
-    """Require textual ETABS evidence before associating an export with an EDB."""
-    try:
-        with path.open("rb") as stream:
-            sample = stream.read(65536)
-    except OSError:
-        return False
-    if not sample or b"\x00" in sample:
-        return False
-    printable = sum(byte in (9, 10, 12, 13) or 32 <= byte <= 126 or byte >= 160 for byte in sample)
-    return printable / len(sample) >= 0.9 and any(marker in sample.upper() for marker in ETABS_EXPORT_MARKERS)
 
 
 def read_edb(path, ocr):
@@ -52,10 +38,8 @@ def read_edb(path, ocr):
         if companion.stat().st_mtime_ns < path.stat().st_mtime_ns:
             stale.append(companion.name)
             continue
-        if not _looks_like_etabs_export(companion):
-            continue
-        chunks, pages, detail, status, complete = text_reader.read_code(
-            companion, companion.suffix.casefold(), ocr,
+        chunks, pages, detail, status, complete = structural_model_reader.read(
+            companion, companion.suffix.casefold(), ocr, expected="ETABS",
         )
         if chunks:
             for item in chunks:
@@ -105,6 +89,9 @@ def read_export(path, ext, ocr):
             result = read_dxf_modelspace(companion)
         elif suffix == ".ifc":
             result = ifc_reader.read(companion)
+        elif suffix in structural_model_reader.EXTENSIONS:
+            expected = {".sdb": "SAP2000", ".fdb": "SAFE", ".edb": "ETABS"}[ext]
+            result = structural_model_reader.read(companion, suffix, ocr, expected=expected)
         elif suffix in text_reader.CODE_EXTENSIONS:
             result = text_reader.read_code(companion, suffix, ocr)
         else:

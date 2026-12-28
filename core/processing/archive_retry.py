@@ -1,10 +1,11 @@
-"""Track incomplete ZIP members and publish replacement Silver rows."""
+"""Track incomplete archive members and publish replacement Silver rows."""
 
 import json
 from core.processing.unicode_normalizer import normalize_record
 from pathlib import Path
 
-from core.processing.content_cleaner import split_chunks
+from core.converters.archives.archive_summary import ArchiveChunks
+from core.converters.archives.container_extract import ARCHIVES
 from core.processing.metadata_extractor import source_hash
 from core.readers.registry import extract
 from core.source.local_client import file_index, resolve_file
@@ -43,7 +44,8 @@ def partial_rows(output, base):
     for row in rows(base):
         row = replacements.get(identity(row), row)
         name = row.get("file_name") or row.get("file_path") or ""
-        if Path(name).suffix.casefold() == ".zip" and row.get("status") == "PARTIAL":
+        done = (row.get("archive_progress") or {}).get("archives", {}).get("")
+        if not done and Path(name).suffix.casefold() in ARCHIVES and row.get("status") == "PARTIAL":
             yield row
 
 
@@ -62,7 +64,7 @@ def save_report(output, base):
                 "status": row["status"],
                 "files_discovered": len(files) if files is not None else None,
                 "files_processed": sum(state != "PENDING" for state in files.values()) if files is not None else None,
-                "files_completed": sum(state == "COMPLETE" for state in files.values()) if files is not None else None,
+                "files_completed": sum(state in ("COMPLETE", "SUMMARIZED") for state in files.values()) if files is not None else None,
                 "files_in_jsonl": len({key for chunk in row.get("chunks", []) if (key := member(chunk))}),
                 "detail": row.get("detail", ""),
             }
@@ -83,7 +85,7 @@ def retry(output, base, raw, ocr, *, oda_path=None, archive_temp_dir=None):
             print(f"{path}: chạy lại job gốc để tạo checkpoint theo file con.", flush=True)
             continue
         if source_hash(path) != progress["sha256"]:
-            print(f"{path}: ZIP nguồn đã thay đổi. Tạo job mới cho phiên bản này.", flush=True)
+            print(f"{path}: File nén nguồn đã thay đổi. Tạo job mới cho phiên bản này.", flush=True)
             continue
         try:
             new_chunks, _, detail, status, complete = extract(
@@ -96,10 +98,16 @@ def retry(output, base, raw, ocr, *, oda_path=None, archive_temp_dir=None):
         if status != "SUCCESS":
             status = "PARTIAL"
         updated_members = {member(chunk) for chunk in new_chunks}
-        chunks = [chunk for chunk in row.get("chunks", []) if member(chunk) not in updated_members]
-        chunks.extend(split_chunks(new_chunks))
-        for number, chunk in enumerate(chunks, 1):
-            chunk["chunk_no"] = number
+        output_chunks = ArchiveChunks()
+        for chunk in row.get("chunks", []):
+            if member(chunk) not in updated_members:
+                output_chunks.add(chunk)
+        for chunk in new_chunks:
+            output_chunks.add(chunk)
+        chunks = output_chunks.render()
+        if output_chunks.truncated:
+            status, complete = "PARTIAL", False
+            detail += " Đã lược nội dung theo giới hạn dung lượng archive."
         row.update(chunks=chunks, status=status, detail=detail, content_complete=complete)
         replacements[identity(row)] = normalize_record(row)
         print(f"{path}: {status}. {detail}", flush=True)

@@ -15,7 +15,7 @@ const routes = [
   ['anh-ocr', '.jpg .jpeg .png .webp .bmp .tif .tiff .gif .jfif .ico .psd .emf .eps'],
   ['pdf', '.pdf'],
   ['xps', '.xps'],
-  ['word-docx', '.docx'],
+  ['word-docx', '.docx .docm'],
   ['word-doc-chuyen-doi', '.doc'],
   ['bang-tinh', '.xlsx .xlsm .csv .tsv'],
   ['excel-xls-chuyen-doi', '.xls'],
@@ -38,7 +38,7 @@ const routes = [
   ['bim-revit-thu-vien', '.rfa .rte'],
   ['cad-mo-hinh', '.dgn .skp'],
   ['mo-hinh-tinh-toan', '.edb .fdb .sdb .mcdx .cpt .mshx .sco'],
-  ['van-ban-tinh-toan', '.$et .$2k .s2k'],
+  ['van-ban-tinh-toan', '.$et .$2k .s2k .f2k .e2k'],
   ['deepex', '.deep .deepr'],
   ['matlab', '.m .asv .fig'],
   ['mathcad', '.xmcd'],
@@ -49,7 +49,7 @@ const routes = [
   ['illustrator-ai', '.ai'],
   ['archive', '.zip .rar .7z'],
   ['font', '.ttf .otf .ttc'],
-  ['van-ban', '.txt .md .log .json .yaml .yml .xml .html .htm .py .sql .lsp .f2k .e2k .js .css .bat .cmd .ps1 .c .h .cpp .cs .java .ts .sh .ini .cfg'],
+  ['van-ban', '.txt .md .log .json .yaml .yml .xml .html .htm .py .sql .lsp .js .css .bat .cmd .ps1 .c .h .cpp .cs .java .ts .sh .ini .cfg'],
 ];
 const routeByExtension = new Map(routes.flatMap(([route, extensions]) =>
   extensions.split(' ').map(extension => [extension, route])));

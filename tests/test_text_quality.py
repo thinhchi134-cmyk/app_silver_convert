@@ -121,7 +121,6 @@ class TextQualityTests(unittest.TestCase):
             ("a.rar", "THUYEÁT MINH D16a200", "THUYẾT MINH D16a200", {}),
             ("a.pdf", "BiӇu ÿӗ tѭѫng tác", "Biểu đồ tương tác", {}),
             ("a.dwg", "MẶT BẰNG 4Ø25", None, {"verified_encoding": "vni"}),
-            ("a.dwg", "MAËT BAÈNG", None, {"stage": "cad_proxy_inventory"}),
             ("a.dwg", "TOA/FN BO/M/J", None, {"stage": "cad_dxf",
              "cad_font": {"font": "unknown.shx", "font_available": False}}),
             ("a.jpg", "RAY NHM TRN", None, {"stage": "ocr", "coordinate_space": "image_pixels"}),

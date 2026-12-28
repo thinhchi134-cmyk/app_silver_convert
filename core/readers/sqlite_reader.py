@@ -1,56 +1,61 @@
-"""Đọc cấu trúc và toàn bộ hàng của các bảng SQLite thông thường."""
-
-from base64 import b64encode
+"""Read SQLite user tables in a read-only transaction. Never run saved views."""
 from contextlib import closing
-import json
 import sqlite3
 
-from .base_reader import chunk
+from .structured_summary import BlobSize, TableSummary
 
-# đọc tệp SQLite, trích xuất tên các bảng thường, cột và toàn bộ hàng dữ liệu.
+
 def identifier(value):
     return '"' + value.replace('"', '""') + '"'
 
-# encodes các giá trị nhị phân thành Base64 để lưu trữ trong JSON. Nếu giá trị không phải là bytes, ném ra TypeError.
-def encode_blob(value):
-    if isinstance(value, bytes):
-        return {"base64": b64encode(value).decode("ascii")}
-    raise TypeError(f"Kiểu SQLite không hỗ trợ: {type(value).__name__}")
 
-# đọc tệp SQLite, trích xuất tên các bảng thường, cột và toàn bộ hàng dữ liệu. 
-#Trả về danh sách các cụm văn bản, metadata (None), thông tin chi tiết về số lượng hàng và bảng, trạng thái xử lý và cờ chỉ ra xem có dữ liệu hay không.
+def _rows(db, table, columns):
+    # Ask SQLite for BLOB lengths instead of transferring attachments into Python.
+    fields = [identifier(name) for name, _ in columns]
+    source = "main." + identifier(table)
+    limit = db.getlimit(sqlite3.SQLITE_LIMIT_COLUMN) if hasattr(db, "getlimit") else 2000
+    if len(fields) * 2 > limit:
+        yield from db.execute(f"SELECT {', '.join(fields)} FROM {source}")
+        return
+    expressions = [
+        f"CASE WHEN typeof({f})='blob' THEN length({f}) ELSE {f} END, typeof({f})='blob'"
+        for f in fields
+    ]
+    for row in db.execute(f"SELECT {', '.join(expressions)} FROM {source}"):
+        yield [BlobSize(v) if blob else v for v, blob in zip(row[::2], row[1::2])]
+
+
 def read(path, ext, ocr):
     with path.open("rb") as stream:
         if stream.read(16) != b"SQLite format 3\0":
-            return [], None, "Tệp DB không có chữ ký SQLite. Cần xác định phần mềm nguồn để đọc.", "UNSUPPORTED", False
+            return [], None, "Không có chữ ký SQLite.", "UNSUPPORTED", False
 
-    chunks = []
-    row_count = 0
+    out = TableSummary("SQLite")
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
         db.text_factory = lambda value: value.decode("utf-8", errors="replace")
         db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        tables = sorted(
-            row[1] for row in db.execute("PRAGMA main.table_list")
-            if row[2] == "table" and not row[1].startswith("sqlite_")
-        )
+        tables = sorted(row[1] for row in db.execute("PRAGMA main.table_list")
+                        if row[2] == "table" and not row[1].startswith("sqlite_"))
         for table in tables:
-            columns = db.execute(
-                "SELECT name, type FROM pragma_table_xinfo(?, 'main') WHERE hidden != 1 ORDER BY cid",
-                (table,),
-            ).fetchall()
-            if not columns:
-                continue
-            schema = ", ".join(f"{name} ({kind})" if kind else name for name, kind in columns)
-            chunks.append(chunk(len(chunks) + 1, f"Bảng {table}. Cột: {schema}.", f"SQLite · {table}"))
-            fields = [identifier(name) for name, _ in columns]
-            names = [name for name, _ in columns]
-            for row in db.execute(f"SELECT {', '.join(fields)} FROM main.{identifier(table)}"):
-                content = json.dumps(dict(zip(names, row)), ensure_ascii=False, default=encode_blob)
-                chunks.append(chunk(len(chunks) + 1, content, f"SQLite · {table}"))
-                row_count += 1
-    detail = (
-        f"SQLite: đã trích xuất {row_count} hàng từ {len(tables)} bảng thường. "
-        "Giá trị nhị phân được mã hóa Base64."
-    )
-    return chunks, None, detail, "PARTIAL" if chunks else "METADATA_ONLY", False
+            try:
+                fields = db.execute(
+                    "SELECT name,type,pk FROM pragma_table_xinfo(?, 'main') WHERE hidden != 1 ORDER BY cid",
+                    (table,)).fetchall()
+                columns = [(name, kind) for name, kind, pk in fields]
+                keys = [f"PK: {name}" for name, _, pk in fields if pk]
+                for target, source, dest in db.execute(
+                        'SELECT "table","from","to" FROM pragma_foreign_key_list(?, \'main\')', (table,)):
+                    keys.append(f"FK: {source} → {target}.{dest or 'PK'}")
+                out.table(table, columns, _rows(db, table, columns), keys)
+            except sqlite3.DatabaseError as error:
+                out.failed += 1
+                out.add(table, [f"{table}: {type(error).__name__}"])
+        out.add("SQLite · Đối tượng", (
+            f"{kind}: {name} ({table}) · {sql or ''}" for kind, name, table, sql in db.execute(
+                "SELECT type,name,tbl_name,sql FROM main.sqlite_schema WHERE type IN ('view','trigger','index') "
+                "AND name NOT GLOB 'sqlite_*' ORDER BY type,name")))
+        out.add("SQLite · Bảng ảo", (f"Bảng ảo: {row[1]}" for row in db.execute(
+            "PRAGMA main.table_list") if row[2] == "virtual"))
+    return out.finish()

@@ -1,34 +1,63 @@
 import collections
 import csv
 import re
+from contextlib import closing
 from datetime import date, datetime, time
 
-from core.processing.content_cleaner import split_text
+from decimal import Decimal
 
 from .base_reader import chunk
 
 
-def read_delimited(path, ext, ocr):
-    chunks = []
-    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as stream:
-        sample = stream.read(8192)
-        stream.seek(0)
+_Field = collections.namedtuple("_Field", "row column value data_type number_format font",
+                                defaults=("", None))
+_NUMBER = re.compile(r"[+-]?(?:0|[1-9][0-9]*)(?:[.][0-9]+)?")
+
+
+def _field(row, col, text):
+    # Leave padded identifiers and ambiguous thousands separators untouched.
+    if len(text) <= 40 and _NUMBER.fullmatch(text):
+        return _Field(row, col, Decimal(text) if "." in text else int(text), "n")
+    if len(text) == 10 and text[4:5] == "-":
         try:
-            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
-        except csv.Error:
-            dialect = csv.excel_tab if ext == ".tsv" else csv.excel
-        reader = csv.reader(stream, dialect)
-        header = next(reader, [])
-        count = 0
-        for count, values in enumerate(reader, 1):
-            content = "; ".join(value.strip() for value in values if value.strip())
-            if content:
-                chunks.extend(chunk(len(chunks)+2, part, "Table data") for part in split_text(content))
-    description = (
-        f"Table columns: {', '.join(header)}. Data rows: {count}. "
-        f"Source: {path.name}."
-    )
-    return [chunk(1, description, "Table schema"), *chunks], None, "", "SUCCESS", True
+            return _Field(row, col, date.fromisoformat(text), "d")
+        except ValueError:
+            pass
+    if text.startswith("="):
+        return None
+    return _Field(row, col, text, "s")
+
+
+def _delimited_rows(reader):
+    for number, row in enumerate(reader, 1):
+        yield [cell for col, raw in enumerate(row, 1)
+               if (text := raw.strip()) and (cell := _field(number, col, text)) is not None]
+
+
+def read_delimited(path, ext, ocr):
+    with path.open("rb") as source:
+        bom = source.read(2)
+    encoding = "utf-16" if bom in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    with path.open("r", encoding=encoding, errors="replace", newline="") as stream:
+        sample = stream.read(8192)
+        candidates = ("\t", ",", ";", "|") if ext == ".tsv" else (",", ";", "\t", "|")
+        if ext == ".tsv" and "\t" in sample:
+            delimiter = "\t"
+            stream.seek(0)
+        elif re.fullmatch(r"sep=[,;\t|]", sample.partition("\n")[0].rstrip("\r"), re.I):
+            delimiter = sample[4]
+            stream.seek(0)
+            stream.readline()
+        else:
+            stream.seek(0)
+            try:
+                delimiter = csv.Sniffer().sniff(sample, delimiters="".join(candidates)).delimiter
+            except csv.Error:
+                # Titles and footer rows often have fewer fields than the table.
+                lines = sample.splitlines()[:50]
+                delimiter = max(candidates, key=lambda d: sum(d in line for line in lines))
+        rows = _delimited_rows(csv.reader(stream, delimiter=delimiter))
+        return _summarize([(path.name, rows)], path.name, tabular=True)
 
 
 def _display(value):
@@ -39,264 +68,341 @@ def _display(value):
     return str(value)
 
 
-# Chế độ trích theo kích thước sheet (đếm bằng dòng có nội dung):
-# - Sheet nhỏ hơn ROW_MODE_MAX_ROWS dòng: 1 dòng = 1 chunk kèm toạ độ ô
-#   (hành vi hiện tại, giữ nguyên từng ký tự).
-# - Sheet từ ROW_MODE_MAX_ROWS dòng trở lên: các block liền kề, mỗi block
-#   tối đa BLOCK_MAX_ROWS dòng / BLOCK_MAX_CHARS ký tự, dòng dạng
-#   "R{số}: v1 | v2 | ..."; tiêu đề/cột/đơn vị đầu sheet giữ nguyên văn;
-#   tiêu đề lặp lại ở giữa sheet bị bỏ và đếm trong digest.
-ROW_MODE_MAX_ROWS = 50
-BLOCK_MAX_ROWS = 50
-BLOCK_MAX_CHARS = 8000
-# Cap cứng chống sheet khổng lồ: vượt cap thì phần cuối không vào chỉ mục,
-# digest ghi rõ số dòng bỏ sót (dữ liệu đầy đủ vẫn nằm trong file gốc/parquet).
-MAX_SHEET_ROWS = 200_000
-# Bớt nhiễu: số ô công thức giữ nguyên văn cho mỗi pattern khi thiếu giá
-# trị cache; giới hạn số ô quét để đếm giá trị lặp trong digest.
-MAX_FORMULA_EXAMPLES = 3
-DIGEST_MAX_SCANNED_CELLS = 500_000
-MAX_HEADER_ROWS = 10
+MAX_DETAIL_CHARS = 1500
+MAX_CHUNK_CHARS = 1000
+TARGET_MAX_CHUNKS = 20
+MAX_UNIQUE_EXAMPLES = 20
+MAX_TRACKED_VALUES = 256
+MAX_KEYWORDS = 50
+MAX_HEADER_SCAN_ROWS = 50
 
 
-def _looks_numeric(text):
-    try:
-        float(str(text).replace(",", "").strip())
-    except ValueError:
-        return False
-    return True
+def parser_metadata(profile, ext=".xlsx"):
+    import hashlib
+    import platform
+
+    settings = (MAX_DETAIL_CHARS, MAX_CHUNK_CHARS, TARGET_MAX_CHUNKS,
+                MAX_UNIQUE_EXAMPLES, MAX_TRACKED_VALUES, MAX_KEYWORDS, MAX_HEADER_SCAN_ROWS)
+    config = f"{profile}|excel-semantic-v5|{settings}"
+    if ext in {".csv", ".tsv"}:
+        return dict(parser_name="csv-semantic", parser_version=platform.python_version(),
+                    config_hash=hashlib.sha256(f"{config}|{ext}".encode()).hexdigest())
+    import openpyxl
+    return dict(parser_name="openpyxl-semantic", parser_version=openpyxl.__version__,
+                config_hash=hashlib.sha256(config.encode()).hexdigest())
+
+
+_REFERENCE = re.compile(r"\b(?:ISO|EN|DIN|ASTM|BS|ACI|IEC|TCVN|QCVN|ASME|JIS)\s*[-A-Z]*\d", re.I)
+_ALERT = re.compile(r"\b(?:fail(?:ed)?|ng|nok|not ok|warning|error|không đạt|cảnh báo|lỗi)\b", re.I)
+_NOTE = re.compile(r"^(?:note|remark|ghi chú|chú ý|description|mô tả)\b", re.I)
+_CODE = re.compile(r"\b(?:id|no|stt|code|mã|serial|year|năm|index|zip|phone|số thứ tự)\b|(?:ID|Code)$", re.I)
+_PARAM = re.compile(r"^(?:parameter|property|thông số|ký hiệu)\b", re.I)
+_ORDINAL = re.compile(r"^(?:stt|số thứ tự|no\.?|#|index|s/n)$", re.I)
+_AMOUNT = re.compile(
+    r"\b(?:qty|quantity|unit price|price|amount|cost|revenue|sales|balance|salary|hours|count|"
+    r"số lượng|đơn giá|thành tiền|doanh thu|chi phí|số đơn|tồn kho|lương|số tiền|"
+    r"tỷ lệ|vnd|vnđ|usd|eur)\b", re.I)
+_TOTAL = re.compile(
+    r"^(?:tổng(?: cộng| tiền| giá trị)?|cộng|thành tiền|thuế(?: gtgt)?|vat|chiết khấu|"
+    r"tạm tính|phải trả|grand total|sub[ -]?total|total|tax|discount|amount due|net total)"
+    r"(?:$|[:\s(])", re.I)
+_PERIOD = re.compile(r"^(?:tháng|quý|month|quarter|week|tuần|ngày|day)\b", re.I)
+_IDENTIFIER = re.compile(r"^(?=.*\d)[A-Za-z]*[-_]?\d+(?:[-_][\w]+)*$")
+_MEASURE = re.compile(r"width|length|thick|height|weight|area|volume|pressure|temperature|chiều|khối lượng|diện tích|\b(?:mm|cm|kg|mpa|kn|m²|m³)\b", re.I)
+_UNIT = re.compile(r"(?:deg|°C|%|[kcmMGµ]?(?:m|g|N|Pa|W|V|A|s|L|Hz)[²³23]?)(?:[-./·][\w²³]+)*")
+
+
+
+def _samples(counts):
+    """Compress observed code runs only, retaining padding and gaps."""
+    groups = {}
+    for value, _ in counts.most_common(MAX_TRACKED_VALUES):
+        match = re.fullmatch(r"([^\W\d_]+[-_]?)([0-9]+)", value)
+        if not match:
+            groups[value] = None
+            continue
+        prefix, digits = match.groups()
+        width = len(digits) if digits.startswith("0") else 0
+        groups.setdefault((prefix, width), {})[int(digits)] = value
+
+    items = []
+    for key, codes in groups.items():
+        if codes is None:
+            items.append(key)
+            continue
+        numbers = sorted(codes)
+        start = 0
+        for end, number in enumerate(numbers):
+            if end + 1 < len(numbers) and numbers[end + 1] == number + 1:
+                continue
+            if end - start >= 2:
+                items.append(f"{codes[numbers[start]]}–{codes[number]}")
+            else:
+                items.extend(codes[n] for n in numbers[start:end + 1])
+            start = end + 1
+    # Keep a compact list intact when it fits in a quarter of a chunk.
+    limit = MAX_UNIQUE_EXAMPLES
+    if len(", ".join(items)) <= MAX_CHUNK_CHARS // 4:
+        limit = len(items)
+    shortened = len(counts) > MAX_TRACKED_VALUES or len(items) > limit
+    return ", ".join(items[:limit]) + (", …" if shortened else "")
+
+
+def _pack(lines):
+    """Break only between facts unless a single fact exceeds the budget."""
+    part = ""
+    for line in dict.fromkeys(lines):
+        if part and len(part) + len(line) + 1 > MAX_CHUNK_CHARS:
+            yield part
+            part = ""
+        while len(line) > MAX_CHUNK_CHARS:
+            yield line[:MAX_CHUNK_CHARS]
+            line = line[MAX_CHUNK_CHARS:]
+        part = (part + "\n" + line).strip()
+    if part:
+        yield part
+
+
+class _Region:
+    def __init__(self, start):
+        self.end = start
+        self.head = []
+        self.columns = {}
+        self.units = {}
+        self.raw = []
+        self.size = self.rows = self.repeated = 0
+        self.facts = {}
+        self.examples = collections.defaultdict(collections.Counter)
+        self.ranges = {}
+        self.totals = {}
+        self.numeric = set()
+        self.samples = []
+        self.headerless = False
+
+    def add(self, cells, labels):
+        self.end = cells[0].row
+        values = {c.column: _display(c.value).strip() for c in cells}
+        fields = []
+        for index, (col, value) in enumerate(values.items()):
+            if fields and values.get(col - 1, "").endswith("="):
+                fields[-1] = fields[-1][:-1].rstrip() + " = " + value
+            elif (index and cells[index - 1].column == col - 1
+                  and cells[index - 1].data_type == "n" and _UNIT.fullmatch(value)):
+                fields[-1] += " " + value
+            else:
+                fields.append(value)
+        line = " | ".join(fields)
+        if values == self.columns:
+            self.repeated += 1
+            return
+        if self.size <= MAX_CHUNK_CHARS:
+            self.size += len(line) + 1
+            if self.size <= MAX_CHUNK_CHARS:
+                self.raw.append(line)
+
+        if (labels and not self.columns and len(values) > 1
+                and _IDENTIFIER.fullmatch(next(iter(values.values())))):
+            self.headerless = True
+            labels = False
+        # Pivot-style headers often mix a text label with numeric year columns.
+        years = [c.value for c in cells if c.data_type == "n"] if not self.rows else []
+        year_header = (len(years) >= 2 and len(set(years)) == len(years)
+                       and all(isinstance(y, int) and 1900 <= y <= 2100 for y in years)
+                       and cells[0].data_type == "s")
+        if (labels or year_header) and not self.rows and len(self.head) < MAX_HEADER_SCAN_ROWS:
+            units = self.columns and all(_UNIT.fullmatch(v) for v in values.values())
+            if units:
+                self.units.update(values)
+            elif len(values) > 1 and (year_header or not self.columns or any(c.font and c.font.bold for c in cells)
+                                     or len(values) > len(self.columns)):
+                self.columns = values
+            elif self.columns or self.head:
+                labels = False
+            if labels or year_header:
+                self.head.append(line[:MAX_CHUNK_CHARS])
+                return
+
+        first = cells[0].column
+        # Keep source totals separate from records and never add them to extrema.
+        label = next((c for c in cells if c.data_type == "s"), None)
+        if (label and _TOTAL.match(values[label.column])
+                and any(c.data_type == "n" and c.column > label.column for c in cells)
+                and (label.column == first or _ORDINAL.fullmatch(self.columns.get(first, "")))):
+            parts = [values[label.column]]
+            for c in cells:
+                if c.column > label.column:
+                    name = self.columns.get(c.column, "")
+                    parts.append(f"{name}: {values[c.column]}" if name else values[c.column])
+            key = " | ".join(parts)[:MAX_CHUNK_CHARS]
+            self.totals[key] = None
+            if len(self.totals) > MAX_UNIQUE_EXAMPLES:
+                self.totals.pop(next(iter(self.totals)))
+            return
+
+        self.rows += 1
+        if len(self.samples) < 2 and len(line) <= 250:
+            # Preserve associations even when a row contains blank cells.
+            sample = " | ".join(
+                f"{self.columns[c.column]}: {values[c.column]}" if c.column in self.columns
+                else values[c.column] for c in cells
+                if not _ORDINAL.fullmatch(self.columns.get(c.column, "")))
+            if sample and sample not in self.samples:
+                self.samples.append(sample[:MAX_CHUNK_CHARS])
+        if (len(self.facts) < MAX_UNIQUE_EXAMPLES and cells[0].data_type == "s" and len(cells) >= 2 and
+                (not self.columns or _PARAM.search(self.columns.get(first, "")))):
+            self.facts.setdefault((2, values[first][:160]), line[:MAX_CHUNK_CHARS])
+        for c in cells:
+            col = c.column
+            value = values[col]
+            if c.data_type == "e" or _ALERT.search(value):
+                rank = 0
+            elif _REFERENCE.search(value) or _NOTE.search(value) or (labels and len(value) > 120):
+                rank = 1
+            else:
+                rank = None
+            if rank is not None and len(self.facts) < MAX_KEYWORDS + (MAX_UNIQUE_EXAMPLES if rank == 0 else 0):
+                fact = line if len(line) <= MAX_CHUNK_CHARS - 20 else value
+                self.facts.setdefault((rank, value[:160]), fact[:MAX_CHUNK_CHARS])
+            if col not in self.examples and len(self.examples) >= MAX_KEYWORDS:
+                continue
+            name = self.columns.get(col, "")
+            if _ORDINAL.fullmatch(name):
+                continue
+            counts = self.examples[col]
+            if isinstance(c.value, (date, datetime)):
+                # ISO strings avoid comparisons between date and datetime objects.
+                key = (col, "date")
+                low, high = self.ranges.get(key, (value, value))
+                self.ranges[key] = min(low, value), max(high, value)
+                continue
+            if c.data_type == "n":
+                self.numeric.add(col)
+                field = name.replace("_", " ")
+                if not (_CODE.search(field) or _PERIOD.search(field)):
+                    if col in self.units or _MEASURE.search(field) or _AMOUNT.search(field):
+                        key = (col, "number")
+                        low, high = self.ranges.get(key, (c.value, c.value))
+                        self.ranges[key] = min(low, c.value), max(high, c.value)
+                        continue
+                    # Unknown numeric roles: retain examples without inventing a measure.
+                    if len(counts) >= 3 and value not in counts:
+                        continue
+                if re.fullmatch(r"0{2,}", c.number_format) and isinstance(c.value, int):
+                    value = str(c.value).zfill(len(c.number_format))
+            if len(value) > 120:
+                if len(self.facts) < MAX_KEYWORDS:
+                    self.facts.setdefault((2, value[:160]), line[:MAX_CHUNK_CHARS])
+                continue
+            if value in counts or len(counts) <= MAX_TRACKED_VALUES:
+                counts[value] += 1
+
+    def render(self, sheet):
+        title = f"Worksheet: {sheet}"
+        lines = [sheet]
+        if self.size <= MAX_CHUNK_CHARS:
+            lines.extend(self.raw)
+        else:
+            lines.extend(self.head)
+            lines.append(f"Dòng dữ liệu: {self.rows}." + (f" Tiêu đề lặp: {self.repeated}." if self.repeated else ""))
+            lines.extend(reversed(self.totals))
+            lines.extend(self.facts[key] for key in sorted(self.facts))
+            for (col, kind), (low, high) in self.ranges.items():
+                label = self.columns.get(col, "Ngày" if kind == "date" else "Giá trị")
+                label = f"{label} {self.units.get(col, '')}".rstrip()
+                lines.append(f"{label} min={low}, max={high}")
+            for col, counts in self.examples.items():
+                if counts and self.columns.get(col):
+                    samples = _samples(counts)
+                    lines.append(f"{self.columns[col]}: {samples}")
+            if not self.columns or self.numeric.difference(col for col, _ in self.ranges):
+                lines.extend(self.samples)
+        return title, list(_pack(lines))
+
+
+def _regions(rows):
+    current = None
+    for row in rows:
+        cells = [c for c in row if c.value is not None and
+                 (not isinstance(c.value, str) or c.value.strip())]
+        if not cells:
+            continue
+        labels = all(c.data_type in ("s", "inlineStr") for c in cells)
+        # A new text header after numeric records can also start a table without a gap.
+        if current and current.rows and labels and len(cells) > 1:
+            signature = {c.column: c.value.strip() for c in cells}
+            role_count = sum(bool(_CODE.search(v) or _AMOUNT.search(v) or _PERIOD.search(v)
+                                  or _MEASURE.search(v)) for v in signature.values())
+            new_header = (signature != current.columns and len(set(signature.values())) == len(cells)
+                          and ((not current.columns and not current.headerless)
+                               or all(c.font and c.font.bold for c in cells)
+                               or (current.numeric and role_count >= 2))
+                          and not _IDENTIFIER.fullmatch(cells[0].value.strip())
+                          and not any(_ALERT.search(v) for v in signature.values()))
+        else:
+            new_header = False
+        if current and (cells[0].row > current.end + 1 or new_header):
+            yield current
+            current = None
+        if current is None:
+            current = _Region(cells[0].row)
+        current.add(cells, labels)
+    if current:
+        yield current
 
 
 def read(path, ext, ocr):
     from openpyxl import load_workbook
 
-    # openpyxl không tính công thức. Workbook thứ hai chỉ cung cấp giá trị
-    # công thức đã được Excel/LibreOffice tính và lưu trong file.
-    formulas_book = load_workbook(path, read_only=True, data_only=False)
-    values_book = load_workbook(path, read_only=True, data_only=True)
-    chunks = []
-    rows_total = 0
-    formula_count = 0
-    missing_cached_values = 0
-
-    try:
-        for sheet in formulas_book.worksheets:
-            values_sheet = values_book[sheet.title]
-            summary = chunk(len(chunks) + 1, "", f"Worksheet: {sheet.title}")
-            chunks.append(summary)
+    def sheets(book):
+        for sheet in book.worksheets:
             sheet.reset_dimensions()
-            values_sheet.reset_dimensions()
-            rows_read = 0
+            yield sheet.title, sheet.iter_rows()
 
-            # Trạng thái chế độ dòng (sheet nhỏ): buffer các dòng thô, render
-            # y như hành vi cũ khi sheet kết thúc — 1 dòng = 1 chunk.
-            pending = []
-            mode = "row"
-            # Trạng thái chế độ block: block liền kề ≤ BLOCK_MAX_ROWS dòng/
-            # BLOCK_MAX_CHARS ký tự; vùng tiêu đề đầu sheet (dòng toàn chữ,
-            # tối đa MAX_HEADER_ROWS) giữ nguyên văn; dòng lặp lại đúng tiêu
-            # đề bị bỏ và đếm; text công thức khử trùng theo pattern.
-            block_lines = []
-            block_chars = 0
-            block_start = None
-            block_end = 0
-            header_signatures = set()
-            header_zone_left = 0
-            repeated_headers = 0
-            value_counts = collections.Counter()
-            cells_scanned = 0
-            formula_patterns = collections.Counter()
-            formula_examples = {}
-            formula_kept = collections.Counter()
-            formula_missing_cache = 0
-            sheet_formula_count = 0  # digest theo từng sheet, không dùng tổng file
-            rows_capped = 0
-            column_names = []
+    with closing(load_workbook(path, read_only=True, data_only=True, keep_links=False)) as book:
+        identity = book.properties.title or path.stem
+        description = f"{identity} · {len(book.worksheets)} worksheet: {', '.join(book.sheetnames)}"
+        return _summarize(sheets(book), description)
 
-            def flush_block():
-                nonlocal block_lines, block_chars, block_start, block_end
-                if not block_lines:
-                    return
-                title = f"Worksheet: {sheet.title} · Rows {block_start}-{block_end}"
-                if column_names:
-                    columns = " | ".join(column_names)
-                    title += f" · Cols: {columns[:120]}{'…' if len(columns) > 120 else ''}"
-                chunks.append(chunk(len(chunks) + 1, "\n".join(block_lines), title))
-                block_lines = []
-                block_chars = 0
-                block_start = None
-                block_end = 0
 
-            def emit_block_row(row_number, cells):
-                """Một dòng dạng 'R{số}: v1 | v2 | ...' vào block hiện tại."""
-                nonlocal block_lines, block_chars, block_start, block_end
-                nonlocal header_zone_left, repeated_headers, cells_scanned
-                nonlocal formula_count, missing_cached_values, formula_missing_cache
-                nonlocal sheet_formula_count
-                if header_zone_left > 0:
-                    header_zone_left -= 1
-                else:
-                    signature = tuple(
-                        text for text in (_display(value).strip()
-                                          for _, dtype, value, _ in cells
-                                          if dtype != "f")
-                        if text)
-                    if signature and signature in header_signatures:
-                        repeated_headers += 1
-                        return
-                parts = []
-                for _, dtype, value, cached in cells:
-                    text = ""
-                    if dtype == "f":
-                        formula_count += 1
-                        sheet_formula_count += 1
-                        raw = _display(value).strip()
-                        pattern = re.sub(r"\d+", "", raw)
-                        formula_patterns[pattern] += 1
-                        if pattern not in formula_examples:
-                            formula_examples[pattern] = raw
-                        cached_text = _display(cached).strip()
-                        if cached_text:
-                            text = cached_text
-                        else:
-                            missing_cached_values += 1
-                            formula_missing_cache += 1
-                            if formula_kept[pattern] < MAX_FORMULA_EXAMPLES:
-                                formula_kept[pattern] += 1
-                                text = raw
-                    else:
-                        text = _display(value).strip()
-                    if text and cells_scanned < DIGEST_MAX_SCANNED_CELLS:
-                        cells_scanned += 1
-                        value_counts[text] += 1
-                    parts.append(text)
-                line = f"R{row_number}: " + " | ".join(parts)
-                line = line.rstrip(" |")
-                if block_lines and (len(block_lines) >= BLOCK_MAX_ROWS
-                                    or block_chars + len(line) + 1 > BLOCK_MAX_CHARS):
-                    flush_block()
-                if block_start is None:
-                    block_start = row_number
-                block_lines.append(line)
-                block_chars += len(line) + 1
-                block_end = row_number
-
-            rows = zip(sheet.iter_rows(), values_sheet.iter_rows())
-            for row_number, (formula_row, value_row) in enumerate(rows, 1):
-                cells = []
-                has_content = False
-                for formula_cell, value_cell in zip(formula_row, value_row):
-                    value = formula_cell.value
-                    cached = value_cell.value
-                    dtype = formula_cell.data_type
-                    # EmptyCell (ô trống ở cuối dòng sparse) không có .coordinate.
-                    cells.append((getattr(formula_cell, "coordinate", ""), dtype, value, cached))
-                    if dtype == "f" or value not in (None, ""):
-                        has_content = True
-                if not has_content:
+def _summarize(sheets, description, tabular=False):
+    primary, secondary = [], []
+    total = merged = 0
+    for name, rows in sheets:
+        previous = None
+        for index, region in enumerate(_regions(rows)):
+            total += 1
+            title, parts = region.render(name)
+            if tabular:
+                title = name
+            # Combine short, adjacent sections on the same sheet under budget pressure.
+            if (previous and len(previous) == len(parts) == 1
+                    and (min(len(previous[0]), len(parts[0])) < MAX_CHUNK_CHARS // 4
+                         or index >= TARGET_MAX_CHUNKS // 2)):
+                combined = previous[-1] + "\n\n" + parts[0].removeprefix(name + "\n")
+                if len(combined) <= MAX_CHUNK_CHARS:
+                    previous[-1] = combined
+                    merged += 1
                     continue
-                rows_read += 1
-                if rows_read > MAX_SHEET_ROWS:
-                    rows_capped += 1
-                    continue
+            bucket = primary if index == 0 else secondary
+            previous = None
+            if len(bucket) < TARGET_MAX_CHUNKS:
+                bucket.append((total, (title, parts)))
+                previous = parts
 
-                if mode == "row":
-                    pending.append((row_number, cells))
-                    if len(pending) < ROW_MODE_MAX_ROWS:
-                        continue
-                    # Dòng nội dung thứ ROW_MODE_MAX_ROWS: chuyển chế độ block.
-                    mode = "block"
-                    for _, row_cells in pending:
-                        if header_zone_left >= MAX_HEADER_ROWS:
-                            break
-                        if any(dtype == "f" for _, dtype, _, _ in row_cells):
-                            break
-                        signature = tuple(
-                            text for text in (_display(value).strip()
-                                              for _, dtype, value, _ in row_cells
-                                              if dtype != "f")
-                            if text)
-                        if not signature or any(_looks_numeric(text) for text in signature):
-                            break
-                        header_zone_left += 1
-                        header_signatures.add(signature)
-                        if not column_names and len(signature) >= 2:
-                            column_names = list(signature)
-                    for buffered_number, buffered_cells in pending:
-                        emit_block_row(buffered_number, buffered_cells)
-                    pending = []
-                    continue
-                emit_block_row(row_number, cells)
-
-            if mode == "row":
-                for row_number, cells in pending:
-                    fields = []
-                    for coord, dtype, value, cached in cells:
-                        if dtype == "f":
-                            formula_count += 1
-                            cached_text = _display(cached)
-                            if not cached_text:
-                                cached_text = "chưa có giá trị tính được lưu trong file"
-                                missing_cached_values += 1
-                            fields.append(
-                                f"{coord}; Công thức: "
-                                f"{_display(value)}; Giá trị: {cached_text}"
-                            )
-                        elif value not in (None, ""):
-                            fields.append(f"{coord}: {_display(value)}")
-                    if not fields:
-                        continue
-                    row_content = "\n".join(fields)
-                    parts = list(split_text(row_content))
-                    for part_number, part in enumerate(parts, 1):
-                        section = f"Worksheet: {sheet.title} · Row {row_number}"
-                        if len(parts) > 1:
-                            section += f" · Part {part_number}/{len(parts)}"
-                        chunks.append(chunk(len(chunks) + 1, part, section))
-                summary["content"] = (
-                    f"Worksheet: {sheet.title}. Rows with data: {rows_read}."
-                )
-            else:
-                flush_block()
-                digest = [f"Worksheet: {sheet.title}. Rows with data: {rows_read}."]
-                if column_names:
-                    columns = " | ".join(column_names)
-                    digest.append(f"Cột ({len(column_names)}): "
-                                  f"{columns[:300]}{'…' if len(columns) > 300 else ''}")
-                if repeated_headers:
-                    digest.append(f"Đã bỏ {repeated_headers:,} dòng tiêu đề lặp lại.")
-                if sheet_formula_count:
-                    example = next(iter(formula_examples.values()), "")
-                    digest.append(
-                        f"Công thức: {sheet_formula_count:,} ô, "
-                        f"{len(formula_patterns)} mẫu"
-                        + (f" (ví dụ {example})" if example else "")
-                        + (f"; thiếu giá trị cache: {formula_missing_cache:,} ô."
-                           if formula_missing_cache else ".")
-                    )
-                if rows_capped:
-                    digest.append(
-                        f"Đạt cap {MAX_SHEET_ROWS:,} dòng: {rows_capped:,} dòng cuối "
-                        "chưa vào chỉ mục (dữ liệu đầy đủ trong file gốc/parquet)."
-                    )
-                top = [f"{value} x{count:,}"
-                       for value, count in value_counts.most_common(5) if count >= 10]
-                if top:
-                    digest.append("Giá trị lặp nhiều nhất: " + ", ".join(top) + ".")
-                summary["content"] = "\n".join(digest)
-            rows_total += rows_read
-        sheet_count = len(formulas_book.worksheets)
-    finally:
-        formulas_book.close()
-        values_book.close()
-
-    detail = (
-        f"Đã đọc {rows_total:,} dòng có dữ liệu trong {sheet_count:,} worksheet; "
-        f"ghi nhận {formula_count:,} công thức kèm giá trị cache."
-    )
-    if missing_cached_values:
-        detail += (
-            f" {missing_cached_values:,} công thức chưa có giá trị tính được lưu sẵn; "
-            "cần mở và tính lại bằng Excel hoặc LibreOffice nếu cần kết quả."
-        )
-    return chunks, None, detail, "PARTIAL" if rows_total else "METADATA_ONLY", False
+    # Reserve a first chunk per region before adding supplementary examples.
+    groups = [group for _, group in sorted((primary + secondary)[:TARGET_MAX_CHUNKS])]
+    omitted = total - merged - len(groups)
+    chunks = []
+    remaining = TARGET_MAX_CHUNKS - len(groups)
+    for title, parts in groups:
+        extra = min(remaining, len(parts) - 1)
+        remaining -= extra
+        omitted += len(parts) - extra - 1
+        for part in parts[:1 + extra]:
+            chunks.append(chunk(len(chunks) + 1, part, title))
+    detail = f"{description}. Tóm tắt {total} vùng."
+    if not tabular:
+        detail += " Dữ liệu theo bản lưu, chưa xác minh kết quả."
+    if omitted:
+        detail = f"Giới hạn {TARGET_MAX_CHUNKS} chunks, bỏ {omitted} vùng hoặc phần bổ sung. " + detail
+    return chunks, None, detail[:MAX_DETAIL_CHARS], "PARTIAL" if total else "METADATA_ONLY", False

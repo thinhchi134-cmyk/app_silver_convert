@@ -1,6 +1,7 @@
 """Read legacy Office and archive members through temporary, private copies."""
 
 from collections import Counter
+import hashlib
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
@@ -10,6 +11,7 @@ from tempfile import TemporaryDirectory
 import zipfile
 
 from core.source.exclusions import excluded_path
+from .archive_summary import ArchiveChunks, REUSABLE, adaptive, finished, reusable_key, unique_entries
 
 
 
@@ -37,7 +39,9 @@ def legacy_office(path, ocr, extract):
         return [], None, "LibreOffice not found. Install it or set SILVER_SOFFICE.", "UNSUPPORTED", False
     with TemporaryDirectory(prefix="silver_office_") as directory:
         root = Path(directory)
-        source = root / ("source" + path.suffix.lower())
+        # The Excel reader uses the workbook stem when the title is empty.
+        stem = path.stem if extension == ".xlsx" else "source"
+        source = root / (stem + path.suffix.lower())
         shutil.copyfile(path, source)
         result = subprocess.run(
             [executable, f"-env:UserInstallation={(root / 'profile').as_uri()}", "--headless",
@@ -152,7 +156,7 @@ def read_archive_member(path, ocr, extract, *, oda_path=None, archive_temp_dir=N
 
 # Trích xuất nội dung từ tệp nén, có kiểm soát độ sâu, số thành viên và dung lượng giải nén.
 def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, budget=None,
-                    archive_temp_dir=None, extension=None, archive_progress=None, prefix=""):
+                    archive_temp_dir=None, extension=None, archive_progress=None, prefix="", cache=None):
     from core.readers.file_type_detector import detect_extension, detect_from_header, NUMERIC_SUFFIX
     from core.readers.auxiliary_readers import TEMP_EXTENSIONS
     from core.processing.filename_normalizer import clean_filename
@@ -167,13 +171,18 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
         if total_limit <= 0 or member_limit <= 0:
             raise ValueError("Archive byte limits must be positive")
         budget = [total_limit, MAX_MEMBERS, member_limit]
-    chunks, errors = [], []
+    output, errors = ArchiveChunks(), []
+    if cache is None:
+        cache = {}
+    duplicates = summarized = 0
     complete = True
     processed = 0
     with TemporaryDirectory(prefix="silver_archive_", dir=archive_temp_dir) as directory, \
             open_archive(path, extension) as archive:
         root = Path(directory).resolve()
         entries = [entry for entry in members(archive, extension) if not excluded_path(entry[0])]
+        entries = unique_entries(entries, extension)
+        types = Counter(PurePosixPath(n).suffix.lower() for n, *_ in entries)
         known_archives = archive_progress["archives"] if archive_progress is not None else None
         known_files = archive_progress["files"] if archive_progress is not None else None
         if known_archives is not None:
@@ -192,7 +201,7 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
         pending_groups = set()
         if extension == ".zip" and known_files is not None:
             for name, _, _, _ in entries:
-                if known_files.get(prefix + member_name(name, archive_progress)) != "COMPLETE":
+                if known_files.get(prefix + member_name(name, archive_progress)) not in ("COMPLETE", "SUMMARIZED"):
                     path_in_zip = PurePosixPath(name.replace("\\", "/"))
                     pending_groups.add((path_in_zip.parent, path_in_zip.stem.casefold()))
         for name, size, entry, regular in entries:
@@ -205,18 +214,24 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
                     or PureWindowsPath(member_path.name).is_reserved()):
                 errors.append(f"{name}: unsafe or duplicate member.")
                 continue
-            if suffix and suffix not in supported and not NUMERIC_SUFFIX.fullmatch(suffix):
+            if suffix and suffix not in supported and suffix != ".docm" and not NUMERIC_SUFFIX.fullmatch(suffix):
                 errors.append(f"{name}: unsupported format.")
                 continue
             member_key = prefix + member_name(name, archive_progress)
             archive_key = member_key + "!/"
             group = (member_path.parent, member_path.stem.casefold())
-            if known_files is not None and known_files.get(member_key) == "COMPLETE":
+            if known_files is not None and known_files.get(member_key) in ("COMPLETE", "SUMMARIZED"):
+                if known_files[member_key] == "SUMMARIZED":
+                    complete = False
+                    summarized += 1
                 processed += 1
                 if group not in pending_groups or suffix not in companions:
                     continue
                 context_only.add(name)
             if known_archives is not None and known_archives.get(archive_key):
+                if known_archives[archive_key] == "SUMMARIZED":
+                    complete = False
+                    summarized += 1
                 processed += 1
                 continue
             revisiting = known_archives is not None and archive_key in known_archives
@@ -230,13 +245,15 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
             if not revisiting:
                 budget[0] -= size
                 budget[1] -= 1
-            target = root / f"member-{len(selected)}{suffix}"
+            target = root / f"member-{len(selected)}" / member_path.name
             if extension == ".zip":
                 # Use generated directories, never paths supplied by the archive.
                 if suffix in {".ai", ".svg"}:
                     group = (member_path, suffix)
                 folder = groups.setdefault(group, root / f"group-{len(groups)}")
                 target = folder / member_path.name
+            else:
+                target.parent.mkdir()
             selected.append((name, size, entry, target))
         if extension == ".zip":
             selected.sort(key=lambda item: (str(item[3].parent), item[3].suffix.lower() not in companions))
@@ -246,6 +263,8 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
             saved_name = member_name(name, archive_progress)
             detected = target.suffix.lower()
             try:
+                key = None
+                digest = None
                 streamed = False
                 if extension == ".zip":
                     target.parent.mkdir(exist_ok=True)
@@ -256,9 +275,11 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
                         result = extract_archive(source, ocr, extract, supported, extension=".zip",
                                                  oda_path=oda_path, depth=depth + 1, budget=budget,
                                                  archive_temp_dir=archive_temp_dir,
-                                                 archive_progress=archive_progress, prefix=prefix + saved_name + "!/")
+                                                 archive_progress=archive_progress, prefix=prefix + saved_name + "!/", cache=cache)
                     streamed = True
                 elif extension != ".7z":
+                    if detected in REUSABLE:
+                        digest = hashlib.sha256()
                     with archive.open(entry) as source, target.open("wb") as destination:
                         remaining = size
                         while data := source.read(min(1024 * 1024, remaining + 1)):
@@ -266,6 +287,8 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
                             if remaining < 0:
                                 raise ValueError("Member exceeds declared size")
                             destination.write(data)
+                            if digest is not None:
+                                digest.update(data)
                 if not streamed and target.stat().st_size != size:
                     raise ValueError("Member size differs from archive inventory")
                 if name in context_only:
@@ -276,29 +299,47 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
                         signature = detect_from_header(target)
                         if signature in ARCHIVES:
                             detected = signature
-                    if detected not in supported:
+                    if detected not in supported and detected != ".docm":
                         raise ValueError("Unsupported member format")
                 if not streamed and detected in ARCHIVES:
                     result = extract_archive(
                         target, ocr, extract, supported, extension=detected,
                         oda_path=oda_path, depth=depth + 1, budget=budget,
                         archive_temp_dir=archive_temp_dir,
-                        archive_progress=archive_progress, prefix=prefix + saved_name + "!/",
+                        archive_progress=archive_progress, prefix=prefix + saved_name + "!/", cache=cache,
                     )
                 elif not streamed:
-                    result = read_archive_member(target, ocr, extract, oda_path=oda_path,
-                                                 archive_temp_dir=archive_temp_dir, detected_extension=detected)
+                    key = reusable_key(target, detected, digest)
+                    if key in cache:
+                        original = cache[key]
+                        duplicates += 1
+                        result = ([{"content": f"{saved_name} · Trùng nội dung với {original}",
+                                    "section_title": "Bản trùng", "page_number": None}],
+                                  None, "", "SUCCESS", False)
+                    else:
+                        result = adaptive(target, detected, ocr)
+                        if result is None:
+                            result = read_archive_member(target, ocr, extract, oda_path=oda_path,
+                                                         archive_temp_dir=archive_temp_dir, detected_extension=detected)
                 items, _, detail, status, member_complete = result
+                done = finished(detected, items, status, member_complete, detail)
+                if detected in ARCHIVES and known_archives is not None:
+                    done = bool(known_archives.get(prefix + saved_name + "!/"))
+                if done and items and key is not None:
+                    cache.setdefault(key, prefix + saved_name)
                 if known_files is not None and target.suffix.lower() not in ARCHIVES:
-                    known_files[prefix + saved_name] = "COMPLETE" if member_complete else "INCOMPLETE"
+                    known_files[prefix + saved_name] = ("COMPLETE" if member_complete else
+                                                       "SUMMARIZED" if done else "INCOMPLETE")
                 processed += 1
                 complete &= member_complete
-                if not member_complete:
-                    errors.append(f"{name}: {status}. {detail}")
+                if not done:
+                    errors.append(f"{name}: {status}. {detail[:350]}")
+                elif not member_complete:
+                    summarized += 1
                 for item in items:
                     provenance = item.get("provenance", {})
                     member = provenance.get("archive_member")
-                    chunks.append({**item, "provenance": {
+                    output.add({**item, "provenance": {
                         "member_extension": detected,
                         **provenance, "archive_member": f"{saved_name}!/{member}" if member else saved_name,
                     }})
@@ -312,11 +353,26 @@ def extract_archive(path, ocr, extract, supported, *, oda_path=None, depth=0, bu
                 elif index+1 == len(selected) or selected[index+1][3].parent != target.parent:
                     if target.parent.exists():
                         shutil.rmtree(target.parent)
-    complete = complete and (bool(chunks) or processed > 0 and known_files is not None) and not errors
+    chunks = output.render()
+    if known_files is not None:
+        for member in output.truncated:
+            if known_files.get(prefix + member) == "COMPLETE":
+                known_files[prefix + member] = "SUMMARIZED"
+    complete = complete and not output.truncated and (bool(chunks) or processed > 0 and known_files is not None) and not errors
     if known_archives is not None:
-        known_archives[prefix] = complete
+        known_archives[prefix] = complete or ("SUMMARIZED" if processed and not errors else False)
     status = "SUCCESS" if complete else "PARTIAL" if processed else "FAILED" if errors else "METADATA_ONLY"
-    detail = f"Read {processed}/{len(entries)} archive members."
+    detail = f"Đã xử lý {processed}/{len(entries)} mục trong {extension}."
+    if types:
+        detail += " " + ", ".join(f"{ext or 'Không đuôi'}: {n}" for ext, n in types.most_common(20)) + "."
+    if summarized:
+        detail += f" Đã tóm tắt: {summarized}."
+    if duplicates:
+        detail += f" Trùng nội dung: {duplicates}."
+    if output.truncated:
+        detail += f" Giới hạn {output.limit} byte cho chunks, lược nội dung của {len(output.truncated)} file."
+    if entries:
+        detail += " Tệp mẫu: " + ", ".join(n for n, *_ in entries[:6])[:450] + "."
     if errors:
         detail += " " + " ".join(errors[:20])[:4000]
         if len(errors) > 20:

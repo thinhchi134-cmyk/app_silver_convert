@@ -42,20 +42,23 @@ def merge(base, destination, sources):
         for row in records(base):
             key = identity(row)
             if key in extracted and row.get("status") == "UNSUPPORTED":
-                row["derived_extraction"] = extracted[key]
+                extension = PureWindowsPath(row.get("file_name") or "").suffix.lower()
+                if extension not in {".dwg", ".dxf", ".bak"}:
+                    row["derived_extraction"] = extracted[key]
                 chunks = row.setdefault("chunks", [])
                 seen = {(chunk.get("page_number"), chunk["content"].strip()) for chunk in chunks}
                 for stage, item in texts[key]:
+                    if item.get("cad_proxy_inventory"):
+                        continue
                     content = item["content"].strip()
                     page = item.get("page_number")
                     for part in split_text(content):
                         normalized = part.strip()
-                        if not normalized or (page, normalized) in seen:
+                        # Keep CAD style and title context until font repair and final deduplication.
+                        if not normalized or (extension != ".dwg" and (page, normalized) in seen):
                             continue
                         seen.add((page, normalized))
                         provenance = {"stage": stage, "chunk_id": item["chunk_id"]}
-                        if item.get("cad_proxy_inventory"):
-                            provenance["stage"] = "cad_proxy_inventory"
                         if item.get("verified_encoding"):
                             provenance["verified_encoding"] = item["verified_encoding"]
                         if item.get("cad_text_styles"):
@@ -69,7 +72,6 @@ def merge(base, destination, sources):
                             "content": part,
                             "provenance": provenance,
                         })
-                extension = PureWindowsPath(row.get("file_name") or "").suffix.lower()
                 if extension in {".svg", ".dwg", ".ai"}:
                     conversions = extracted[key]
                     recovered = any(

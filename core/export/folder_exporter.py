@@ -280,6 +280,13 @@ def export(root, manifest, selected_group=None, *, session=None, pending_templat
                     # bản ghi có nội dung mà không nằm trong manifest là lỗi thật.
                     if record.get("chunks"):
                         raise ValueError(f"Unexpected version with content: {record_id}")
+                    # Finalize viết manifest dẫn xuất cho MỌI bản ghi kể cả bản ghi
+                    # không resolve được; mục của bản ghi bị bỏ qua phải được loại
+                    # bỏ, nếu không sẽ fail sai "Derived records without a matching
+                    # version" (case thật: lô cad-dwg 28/12 với special_metadata).
+                    tables.pop(record["version_id"], None)
+                    children.pop(record["document_id"], None)
+                    special.pop(record["version_id"], None)
                     continue
                 seen.add(record_id)
                 for table in tables.pop(record["version_id"], []):

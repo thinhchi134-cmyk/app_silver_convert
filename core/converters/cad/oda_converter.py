@@ -7,7 +7,7 @@ from pathlib import Path
 
 from core.converters.cad.cad_preview import export_preview
 
-VERSION = 'silver-auto-converter-1.0'
+VERSION = 'silver-auto-converter-1.1'
 # Yêu cầu user 25/12/2026: block/layout có ít hơn số dòng "nội dung thật" này
 # (tag, ký hiệu, kích thước kiểu '1', '101', 'N') thì bỏ qua khi quét block.
 MIN_BLOCK_CONTENT_LINES = 5
@@ -186,7 +186,10 @@ def _table_content(ent):
     return rows, n_rows, n_cols, truncated
 
 
-def dxf_extract(path, *, include_entity_handles=False):
+_SEARCH_SECTIONS = {"LAYOUT": "Layout", "TITLE": "Tên bản vẽ", "VIEW": "Tên khung nhìn"}
+
+
+def dxf_extract(path, *, include_entity_handles=False, placed_only=False):
     import ezdxf
     doc=ezdxf.readfile(str(path))
     counts=collections.Counter();labels=[]; blocks=[]; used_styles=set(); segments=[]
@@ -196,10 +199,16 @@ def dxf_extract(path, *, include_entity_handles=False):
     msp=doc.modelspace()
 
     style_table = {str(style.dxf.name): style for style in doc.styles}
+    layout_names = [layout.name for layout in doc.layouts if not layout.is_modelspace]
+    title_tag = re.compile(r"^(?:TITLE|(?:DWG|DRAWING|SHEET)(?:TITLE|NAME)|TENBANVE|TENBV)\d*$", re.I)
 
     def add_text(value, style_name, layer, entity_type, handle=None):
         nonlocal total_text_chars
         value = str(value or '').strip()
+        if entity_type not in _SEARCH_SECTIONS and (
+                re.search(r"(?:^|[-_ .])(?:DIM(?:ENSION)?S?|KICH[-_ ]?THUOC)(?:$|[-_ .])", str(layer), re.I)
+                or re.fullmatch(r"[+\-±]?\d+(?:[.,]\d+)?\s*(?:mm|cm|m|°)?", value, re.I)):
+            return
         if not value or total_text_chars >= 300000:
             return
         value = value[:300000 - total_text_chars]
@@ -257,6 +266,20 @@ def dxf_extract(path, *, include_entity_handles=False):
         tables.append({'content':body,'layer':layer,
                        'handle':handle,'rows':n_rows,'columns':n_cols,'truncated':truncated})
 
+    def attributes(insert):
+        for att in insert.attribs:
+            if att.is_invisible:
+                continue
+            value = att.dxf.get('text', '')
+            tag = re.sub(r"[\W_]", "", att.dxf.get('tag', ''))
+            kind = "TITLE" if title_tag.fullmatch(tag) else "ATTRIB"
+            if tag.upper() in {"VIEWNAME", "VIEWTITLE"}:
+                kind = "VIEW"
+            labels.append(value)
+            add_text(value, att.dxf.get('style','Standard'), att.dxf.get('layer',''), kind, att.dxf.get('handle'))
+
+    for layout in layout_names:
+        add_text(layout, "Standard", "", "LAYOUT")
     for i,ent in enumerate(msp):
         if i>=2000000: raise ValueError('DXF too many entities; capped at 2,000,000')
         typ=ent.dxftype();counts[typ]+=1
@@ -276,26 +299,37 @@ def dxf_extract(path, *, include_entity_handles=False):
             add_table(ent)
         elif typ=='INSERT':
             name=ent.dxf.get('name','');blocks.append(name)
-            for att in ent.attribs:
-                value = att.dxf.get('text','')
-                labels.append(value)
-                add_text(value, att.dxf.get('style','Standard'), att.dxf.get('layer',''), 'ATTRIB', att.dxf.get('handle'))
+            attributes(ent)
 
-    # Lượt 2 (yêu cầu user 25/12/2026): block definition + layout paper space —
-    # khung tiêu đề và nội dung bản vẽ thường nằm trong block, không ở trực
-    # tiếp modelspace. Chỉ giữ block có >= MIN_BLOCK_CONTENT_LINES dòng "nội
-    # dung thật" (đã khử trùng) để lọc block tag/ký hiệu/kích thước; modelspace
-    # đã đi lượt 1 nên bỏ qua ở đây.
+    # Follow nested inserts once, including title blocks placed on paper layouts.
+    # Standalone DXF inspection can also include substantial unused definitions.
     kept_blocks=[]
+    referenced = set()
+    pending = list(blocks) + [layout.block_record.dxf.name for layout in doc.layouts if not layout.is_modelspace]
+    while pending:
+        name = pending.pop()
+        if name.casefold() in referenced or name.upper().startswith("*D"):
+            continue
+        referenced.add(name.casefold())
+        block = doc.blocks.get(name)
+        if block is not None:
+            pending.extend(e.dxf.name for e in block if e.dxftype() == "INSERT")
     for block in doc.blocks:
         name=block.name
-        if name=='*Model_Space':
+        if name=='*Model_Space' or name.upper().startswith("*D"):
             continue
         is_paper=name.startswith('*Paper_Space')
+        active = is_paper or name.casefold() in referenced
+        if placed_only and not active:
+            continue
         wanted=('TEXT','MTEXT','ATTRIB') if is_paper else ('TEXT','MTEXT','ATTDEF')
         collected=[];lines=[];seen=set()
         for ent in block:
             kind=ent.dxftype()
+            if kind == 'INSERT' and active:
+                attributes(ent)
+            if kind == 'ATTDEF' and active and not ent.is_const:
+                continue
             if kind=='ACAD_TABLE':
                 # Bảng thu thập độc lập, không qua bộ lọc dòng "nội dung thật"
                 add_table(ent)
@@ -311,7 +345,7 @@ def dxf_extract(path, *, include_entity_handles=False):
                 seen.add(value)
                 lines.append(value)
         meaningful=sum(1 for line in lines if _is_meaningful_line(line))
-        if meaningful < MIN_BLOCK_CONTENT_LINES:
+        if not collected or (not active and meaningful < MIN_BLOCK_CONTENT_LINES):
             continue
         kept_blocks.append(name)
         for ent,value in collected:
@@ -356,9 +390,7 @@ def dxf_extract(path, *, include_entity_handles=False):
     meta={'layers':[l.dxf.name for l in doc.layers], 'entity_counts':dict(counts), 'block_names':sorted(set(blocks))[:5000], 'total_entities':sum(counts.values()), 'proxy_entity_count':proxy_entity_count, 'proxy_graphics_count':proxy_graphics_count, 'text_styles':text_styles, 'font_summary':meta_font_summary, 'block_text_blocks':kept_blocks, 'acad_tables':tables, 'text_segments':segments}
     if all_styles_verified and len(encodings)==1:
         meta['verified_encoding']=next(iter(encodings))
-    from core.converters.cad.proxy_inventory import inventory_proxy_classes
-
-    meta["proxy_classes"] = inventory_proxy_classes(doc)
+    meta["layout_names"] = layout_names
     return meta,'\n'.join(filter(None,labels))[:300000]
 # chuyển đổi file DWG sang DXF sử dụng ODA File Converter.
 def dwg_convert(src, output, oda, version='ACAD2018', timeout=180):
@@ -425,7 +457,7 @@ def read_dxf_modelspace(path, *, source_format="DXF", source_name=None):
 
     # Read inventory and text from the original DXF. A Unicode rewrite may omit
     # proxy/custom entities that ezdxf cannot round-trip.
-    metadata, text = dxf_extract(source_path, include_entity_handles=True)
+    metadata, text = dxf_extract(source_path, include_entity_handles=True, placed_only=source_format == "DWG")
     unicode_by_handle = {}
     audit_path = (unicode_summary or {}).get("files", {}).get("jsonl")
     if audit_path:
@@ -457,8 +489,7 @@ def read_dxf_modelspace(path, *, source_format="DXF", source_name=None):
     )
     kept_blocks = metadata.get("block_text_blocks") or []
     if kept_blocks:
-        detail += (f" Block text: {len(kept_blocks)} block/layout kept "
-                   f"(>= {MIN_BLOCK_CONTENT_LINES} meaningful lines).")
+        detail += f" Block text: {len(kept_blocks)} block/layout kept."
     tables = metadata.get("acad_tables") or []
     if tables:
         detail += (f" Tables: {len(tables)} ACAD_TABLE extracted "
@@ -493,7 +524,7 @@ def read_dxf_modelspace(path, *, source_format="DXF", source_name=None):
             provenance["verified_encoding"] = segment["legacy_encoding"]
         chunks.append({
             "content": segment["content"],
-            "section_title": f"Drawing text | {segment.get('style')} | {segment.get('font') or 'font unspecified'}",
+            "section_title": _SEARCH_SECTIONS.get(segment.get("entity_type"), f"Drawing text | {segment.get('style')} | {segment.get('font') or 'font unspecified'}"),
             "page_number": None,
             "provenance": provenance,
         })
@@ -511,16 +542,6 @@ def read_dxf_modelspace(path, *, source_format="DXF", source_name=None):
                     "handle": table.get("handle"),
                 },
             },
-        })
-    proxy_classes = metadata["proxy_classes"]
-    if proxy_classes:
-        applications = sorted({row["application"] for row in proxy_classes if row["application"]})
-        detail += " Proxy applications: " + (", ".join(applications) or "unknown") + "."
-        chunks.append({
-            "content": json.dumps(proxy_classes, ensure_ascii=False),
-            "section_title": "DXF proxy class inventory",
-            "page_number": None,
-            "provenance": {"stage": "cad_proxy_inventory"},
         })
     return chunks, None, detail, "PARTIAL" if chunks else "METADATA_ONLY", False
 
@@ -567,23 +588,12 @@ def main(argv=None):
                 else:
                     dxf=a.out/'converted_dxf'/f'{uid}.dxf'
                     conv=dwg_convert(src,dxf,oda,timeout=a.timeout)
-                    meta,content=dxf_extract(dxf)
+                    meta,content=dxf_extract(dxf, placed_only=True)
                     # text_segments/acad_tables carry extracted content
                     # separately to avoid duplicating large content inside
                     # results.jsonl metadata.
-                    compact_meta = {key: value for key, value in meta.items()
-                                    if key not in ('text_segments', 'acad_tables')}
+                    compact_meta = {"layout_names": meta["layout_names"]}
                     rec.update(status='SUCCESS',metadata={**compact_meta,**conv},converted_path=str(dxf))
-                    if meta.get("proxy_classes"):
-                        put(txt, {
-                            "document_id": uid,
-                            "version_id": row.get("version_id"),
-                            "chunk_id": f"{uid}:dxf:proxy-inventory",
-                            "content": json.dumps(meta["proxy_classes"], ensure_ascii=False),
-                            "source_path": str(src),
-                            "locator": "DXF proxy class inventory",
-                            "cad_proxy_inventory": True,
-                        })
                     if conv.get("preview_path"):
                         put(previews, {
                             "document_id": uid, "version_id": row.get("version_id"),
@@ -609,7 +619,7 @@ def main(argv=None):
                             'document_id':uid,'version_id':row.get('version_id'),
                             'chunk_id':f'{uid}:dxf:text:{index:06d}','content':segment['content'],
                             'source_path':str(src),
-                            'locator':f"dxf · style={segment.get('style')} · font={segment.get('font') or 'unspecified'}",
+                            'locator':_SEARCH_SECTIONS.get(segment.get("entity_type"), f"dxf · style={segment.get('style')} · font={segment.get('font') or 'unspecified'}"),
                             'cad_font':font_info,
                         }
                         if segment.get('legacy_encoding'):

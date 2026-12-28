@@ -984,7 +984,7 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                     continue
                 eligible_chunks += 1
                 stage = provenance.get("stage")
-                is_cad = stage == "cad_dxf" or (stage == "auto-convert" and extension in {".dwg", ".dxf"}) or bool(provenance.get("cad_font"))
+                is_cad = stage == "cad_dxf" or extension in {".dwg", ".bak", ".dxf"} or bool(provenance.get("cad_font"))
                 baseline = nfc(raw)
                 if is_cad:
                     baseline = re.sub(r"%%[uUoOkK]", "", baseline)
@@ -1051,7 +1051,7 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                     "mojibake", "control_characters", "replacement_character",
                     "possible_ocr_noise",
                 }
-                can_proofread = bool(model and not exact and not fonts
+                can_proofread = bool(model and not is_cad and not exact and not fonts
                                      and not any(item.get("review_only") for item in dictionary_suggestions)
                                      and extension not in {".zip", ".rar", ".7z", ".tmp"}
                                      and (remaining_issues or dictionary_suggestions)
@@ -1203,6 +1203,9 @@ def clean_silver(silver: Path, *, output_path: Path | None = None,
                 _strip_debug_provenance(
                     chunk, review_state="corrected" if corrected != raw else "raw_retained"
                 )
+            if outer_extension in {".dwg", ".bak", ".dxf", ".zip", ".rar", ".7z"}:
+                from .cad_search import compact
+                compact(record, outer_extension)
             output.write(json.dumps(normalize_record(record), ensure_ascii=False) + "\n")
 
         summary = {

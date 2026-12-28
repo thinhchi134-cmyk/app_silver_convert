@@ -2,7 +2,7 @@ from core.converters.archives.container_extract import ARCHIVES, LEGACY_OFFICE
 from core.converters.revit import revit_reader
 from . import backup_reader, database_reader, docx_reader, excel_reader, ifc_reader, image_reader, other_readers, pdf_reader, pptx_reader, text_reader
 from .file_type_detector import detect_extension
-from . import auxiliary_readers, etabs_companion_reader, etabs_reader, exe_reader, font_readers, graphics_reader, technical_readers
+from . import auxiliary_readers, etabs_companion_reader, structural_model_reader, exe_reader, font_readers, graphics_reader, technical_readers
 from . import cad_template_reader, deepex_reader, mathcad_reader, matlab_reader, outlook_reader, project_reader
 from . import sconcrete_reader, shortcut_reader, structural_binary_reader, vba_reader, video_reader
 
@@ -13,6 +13,7 @@ DATABASES = {'.db', '.sqlite', '.sqlite3', '.mdb', '.accdb', '.edb', '.fdb', '.s
 BACKUP_TYPES = {'.bak', '.rws', '.dat'}
 SUPPORTED = IMAGE | TEXT | TABULAR | DATABASES | set(LEGACY_OFFICE) | ARCHIVES | {'.pdf','.pptx','.docx','.ifc','.rvt'}
 SUPPORTED |= BACKUP_TYPES | {'.dxf'} | text_reader.CODE_EXTENSIONS | font_readers.EXTENSIONS
+SUPPORTED |= structural_model_reader.EXTENSIONS
 SUPPORTED |= technical_readers.EXTENSIONS
 SUPPORTED.add(".exe")
 SUPPORTED |= auxiliary_readers.LOG_EXTENSIONS | auxiliary_readers.TEMP_EXTENSIONS | auxiliary_readers.CAD_RESOURCES.keys()
@@ -40,8 +41,7 @@ READERS = {
     '.deep': deepex_reader.read,
     '.deepr': deepex_reader.read,
     '.edb': database_reader.read,
-    '.$et': etabs_reader.read,
-    '.e2k': etabs_reader.read,
+    **dict.fromkeys(structural_model_reader.EXTENSIONS, structural_model_reader.read),
     '.exe': exe_reader.read,
     '.dll': exe_reader.read,
     '.fmp': text_reader.read_code,
