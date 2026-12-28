@@ -47,7 +47,8 @@ class ProcessingWorker(QObject):
               cad_images_dir=None, export_ifc_elements=False, cad_unicode_debug=False,
               verify_source=False, proposed_labels=False, agents=None, agent_model="", agent_limit=500,
           llm_diacritic=False, llm_model="", llm_limit=0,
-          aero=False, pdf_semantic=False,
+          aero=False, pdf_semantic=False, pdf_adaptive=False, word_adaptive=False,
+          ppt_adaptive=False, text_adaptive=False, structured_adaptive=False,
               font_agents=False, font_model="",
               file_describe=False, describe_model="", similar_files=False,
               semantic_review=False, semantic_model="", no_content=False):
@@ -96,6 +97,16 @@ class ProcessingWorker(QObject):
             args.append("--aero")
         if pdf_semantic:
             args.append("--pdf-semantic")
+        if pdf_adaptive:
+            args.append("--pdf-adaptive")
+        if word_adaptive:
+            args.append("--word-adaptive")
+        if ppt_adaptive:
+            args.append("--ppt-adaptive")
+        if text_adaptive:
+            args.append("--text-adaptive")
+        if structured_adaptive:
+            args.append("--structured-adaptive")
         if font_agents:
             args.append("--font-agents")
             if font_model:

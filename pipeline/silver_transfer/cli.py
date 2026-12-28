@@ -59,6 +59,22 @@ def run(argv):
     parser.add_argument("--pdf-verifier-model", default="qwen3.5:9b")
     parser.add_argument("--pdf-no-verify", action="store_true",
                         help="Không kiểm chứng trường critical bằng model thứ hai")
+    parser.add_argument("--pdf-adaptive", action="store_true",
+                        help="Trích xuất PDF thích ứng nhẹ (offline, không VLM) "
+                             "thay cho pipeline VLM semantic")
+    parser.add_argument("--word-adaptive", action="store_true",
+                        help="Trích xuất Word (.docx/.docm/.doc) thích ứng nhẹ "
+                             "(offline, deterministic) theo cấu trúc tài liệu")
+    parser.add_argument("--ppt-adaptive", action="store_true",
+                        help="Trích xuất PowerPoint (.pptx/.pptm/.ppsx/.ppt) thích ứng nhẹ "
+                             "(offline, deterministic) theo cấu trúc slide")
+    parser.add_argument("--text-adaptive", action="store_true",
+                        help="Trích xuất Text/Diagnostic (.txt .log .slog .tlog .err .wrn .lst) "
+                             "thích ứng nhẹ (offline, deterministic): FULL/PROFILE extraction")
+    parser.add_argument("--structured-adaptive", action="store_true",
+                        help="Trích xuất Structured/Code/Markup/Config (.json .xml .yaml .sql .html .css "
+                             ".py .js .sh .ini .toml ...) thích ứng nhẹ (offline, deterministic): "
+                             "FULL/PROFILE/SEMANTIC extraction, che giá trị nhạy cảm")
     add_arguments(parser)
     args = parser.parse_args(argv)
     validate_arguments(parser, args)
@@ -95,6 +111,16 @@ def run(argv):
                     "--pdf-verifier-model", args.pdf_verifier_model]
         if args.pdf_no_verify:
             pdf_args.append("--pdf-no-verify")
+    if args.pdf_adaptive:
+        pdf_args.append("--pdf-adaptive")
+    if args.word_adaptive:
+        pdf_args.append("--word-adaptive")
+    if args.ppt_adaptive:
+        pdf_args.append("--ppt-adaptive")
+    if args.text_adaptive:
+        pdf_args.append("--text-adaptive")
+    if args.structured_adaptive:
+        pdf_args.append("--structured-adaptive")
     invoke("fill", ["--template", template, "--output", base, *raw_args, *ocr_args, *oda_args,
                     *archive_args, *pause_args, *reuse_args, *pdf_args])
     if os.environ.get("SILVER_PROGRESS") == "1":

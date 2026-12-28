@@ -78,6 +78,45 @@ class InputPage(Page):
                                      "template trích xuất và verification bằng model thứ hai. "
                                      "Trang có text gốc giữ nguyên đường đọc cũ và không OCR hai lần. "
                                      "Cần Ollama đang chạy; xem chi tiết ở trang 06 PDF Scan.")
+        self.pdf_adaptive = QCheckBox("PDF Adaptive (nhẹ, offline) — trích xuất thích ứng cho mọi PDF, không cần VLM")
+        self.pdf_adaptive.setToolTip("Routing từng trang bằng PyMuPDF + Tesseract/AERO sẵn có (native/OCR/hybrid/vector/blank). "
+                                     "Tài liệu ≤10 trang và ≤30000 ký tự: giữ toàn bộ nội dung (full extraction); "
+                                     "tài liệu dài hơn: tóm tắt trích xuất ngữ nghĩa xác định (semantic extraction). "
+                                     "Không gọi Ollama/LLM, không tạo file trung gian. Không dùng chung với PDF Semantic (VLM).")
+        self.pdf_adaptive.setChecked(True)
+        self.pdf_adaptive.toggled.connect(
+            lambda on: self.pdf_semantic.setChecked(False) if on and self.pdf_semantic.isChecked() else None)
+        self.pdf_semantic.toggled.connect(
+            lambda on: self.pdf_adaptive.setChecked(False) if on and self.pdf_adaptive.isChecked() else None)
+        self.word_adaptive = QCheckBox("Word Adaptive (nhẹ, offline) — trích xuất .docx/.docm/.doc theo cấu trúc tài liệu")
+        self.word_adaptive.setToolTip("Đọc tuần tự theo thứ tự tài liệu (đoạn, bảng, ảnh/OCR, textbox, chú thích, "
+                                      "header/footer, track changes ở chế độ accepted). "
+                                      "Tài liệu nhỏ (≤10 trang, ≤30000 ký tự): giữ toàn bộ nội dung; "
+                                      "tài liệu lớn hơn: tóm tắt trích xuất ngữ nghĩa xác định. "
+                                       "Không gọi Ollama/LLM, không thực thi macro. "
+                                       "Tệp .doc cũ cần LibreOffice; ảnh nhúng OCR bằng Tesseract nếu có.")
+        self.ppt_adaptive = QCheckBox("PowerPoint Adaptive (nhẹ, offline) — trích xuất .pptx/.pptm/.ppsx theo cấu trúc slide")
+        self.ppt_adaptive.setToolTip("Đọc tuần tự từng slide (tiêu đề, chữ, bảng, biểu đồ, nhóm hình, ảnh/OCR, "
+                                     "SmartArt, ghi chú diễn giả); bảng quá 100 dòng và biểu đồ quá 200 điểm "
+                                     "được profile gọn. Tài liệu ≤30000 ký tự: giữ toàn bộ nội dung; "
+                                     "deck dài hơn: tóm tắt trích xuất ngữ nghĩa xác định theo slide. "
+                                     "Không gọi Ollama/LLM, không thực thi macro. "
+                                     "Tệp .ppt cũ cần LibreOffice; ảnh nhúng OCR bằng Tesseract nếu có.")
+        self.text_adaptive = QCheckBox("Text Adaptive (nhẹ, offline) — trích xuất .txt/.log/.slog/.tlog/.err/.wrn/.lst")
+        self.text_adaptive.setToolTip("Trích xuất stream một lượt, deterministic, không OCR/LLM. "
+                                      "Tệp ≤30000 ký tự đã giải mã: giữ toàn bộ nội dung nguyên văn; "
+                                      "tệp dài hơn: hồ sơ có chọn lọc (event/log, chẩn đoán FATAL/ERROR, "
+                                      "bảng, tham số, trạng thái, stack trace) kèm thống kê bounded. "
+                                      "Tự dò bảng mã (UTF-8/UTF-16/UTF-32/cp1258/cp1252) và che dữ liệu "
+                                      "nhạy cảm theo cấu hình của module (chưa có chính sách che toàn app).")
+        self.structured_adaptive = QCheckBox("Structured/Code Adaptive (nhẹ, offline) — trích xuất .json/.xml/.yaml/.sql/.html/.py/.js/.sh/.ini/.toml...")
+        self.structured_adaptive.setToolTip("Trích xuất deterministic dữ liệu có cấu trúc, mã nguồn, markup và "
+                                            "tệp cấu hình; không OCR/LLM, không thực thi code/SQL, không tải "
+                                            "tài nguyên ngoài. Tệp ≤30000 ký tự: giữ toàn bộ nội dung; "
+                                            "thành phần quá lớn (mảng/bảng/câu lệnh/quy tắc quá 100 phần tử) "
+                                            "được profile gọn kèm ví dụ; tệp dài hơn: tóm tắt trích xuất ngữ "
+                                            "nghĩa xác định theo nhóm. Che mật khẩu/API key/token/cookie/"
+                                            "private key/connection string trước khi ghi (giữ tên trường).")
         self.font_fix = QCheckBox("Agent font: khôi phục chữ hỏng bảng mã cũ (VNI/TCVN3/SHX)")
         self.font_fix.setToolTip("Dò chữ hỏng font từ metadata DWG/PDF và mẫu tự động, rồi khôi phục về Unicode NFC. "
                                  "Chunk không chắc chắn được giữ nguyên và gắn cờ xem lại.")
@@ -174,6 +213,11 @@ class InputPage(Page):
         if os.environ.get("SILVER_BUNDLED_RUNTIME") != "1":
             form.addRow("OCR engine AERO", self.aero)
         form.addRow(self.pdf_semantic)
+        form.addRow(self.pdf_adaptive)
+        form.addRow(self.word_adaptive)
+        form.addRow(self.ppt_adaptive)
+        form.addRow(self.text_adaptive)
+        form.addRow(self.structured_adaptive)
         section("AI và tùy chọn bổ sung")
         form.addRow("Ảnh độc lập", QLabel("Tự động tạo mô tả bằng Qwen và SigLIP2 • Không OCR"))
         form.addRow("AI sửa chữ", self.vlm)

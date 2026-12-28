@@ -140,8 +140,11 @@ class MainWindow(QMainWindow):
             self.tabs[index].setEnabled(active)
             self.pages.widget(index).setEnabled(active)
         page = self.input_page
-        for box in (page.vlm, page.llm_fix, page.aero, page.pdf_semantic, page.font_fix,
-                    page.file_describe, page.semantic_review, *page.agent_roles.values()):
+        for box in (page.vlm, page.llm_fix, page.aero, page.pdf_semantic,
+                    page.word_adaptive, page.ppt_adaptive, page.text_adaptive,
+                    page.structured_adaptive, page.font_fix, page.file_describe,
+                    page.semantic_review,
+                    *page.agent_roles.values()):
             if not allowed:
                 box.setChecked(False)
             box.setEnabled(allowed)
@@ -308,6 +311,11 @@ class MainWindow(QMainWindow):
             llm_model=self.input_page.llm_model.text().strip(),
             aero=self.input_page.aero.isChecked(),
             pdf_semantic=self.input_page.pdf_semantic.isChecked(),
+            pdf_adaptive=self.input_page.pdf_adaptive.isChecked(),
+            word_adaptive=self.input_page.word_adaptive.isChecked(),
+            ppt_adaptive=self.input_page.ppt_adaptive.isChecked(),
+            text_adaptive=self.input_page.text_adaptive.isChecked(),
+            structured_adaptive=self.input_page.structured_adaptive.isChecked(),
             font_agents=self.input_page.font_fix.isChecked(),
             font_model=self.input_page.font_model.text().strip(),
             file_describe=self.input_page.file_describe.isChecked(),

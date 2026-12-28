@@ -40,6 +40,12 @@ ROOT = Path(__file__).resolve().parents[2]
 ENGINE = ROOT / "pipeline"
 DATA = ROOT / "data"
 OCR_GROUPS = {"pdf", "xps", "archive"}
+WORD_GROUPS = {"word-docx", "word-doc-chuyen-doi"}
+PPT_GROUPS = {"slide-pptx", "slide-ppt-chuyen-doi"}
+TEXT_GROUPS = {"van-ban", "nhat-ky-ky-thuat"}
+# Structured/Code/Markup/Config cùng nhóm thư mục với Text (mapping nhóm nằm
+# ngoài repo); fill_silver phân lưu theo đuôi tệp nên hai cờ có thể bật cùng lúc.
+STRUCTURED_GROUPS = {"van-ban", "nhat-ky-ky-thuat"}
 
 
 def progress(event, **fields):
@@ -49,11 +55,14 @@ def progress(event, **fields):
 
 def run(options):
     if options.no_content:
-        for flag in ("vlm", "llm_diacritic", "pdf_semantic", "aero", "font_agents",
-                     "file_describe", "semantic_review"):
+        for flag in ("vlm", "llm_diacritic", "pdf_semantic", "pdf_adaptive", "word_adaptive",
+                     "ppt_adaptive", "text_adaptive", "structured_adaptive",
+                     "aero", "font_agents", "file_describe", "semantic_review"):
             setattr(options, flag, False)
         options.agents = None
         options.oda_path = options.tesseract_path = options.archive_temp_dir = None
+    if getattr(options, "pdf_semantic", False) and getattr(options, "pdf_adaptive", False):
+        raise ValueError("Chọn một trong hai: PDF Semantic (VLM) hoặc PDF Adaptive (offline, không VLM).")
     apply_batch_policy(options)
     started = datetime.now(timezone.utc)
     output = (options.output or DATA / "output" / output_folder_name(started)).resolve()
@@ -194,6 +203,16 @@ def _process_job(options, output, raw, source, oda, tesseract, started, checkpoi
                                                    "qwen3.5:9b"),
                         pdf_no_verify=getattr(options, "pdf_no_verify", False),
                         pdf_retry_failed=getattr(options, "pdf_retry_failed", False))
+    if getattr(options, "pdf_adaptive", False):
+        settings.update(pdf_adaptive=True)
+    if getattr(options, "word_adaptive", False):
+        settings.update(word_adaptive=True)
+    if getattr(options, "ppt_adaptive", False):
+        settings.update(ppt_adaptive=True)
+    if getattr(options, "text_adaptive", False):
+        settings.update(text_adaptive=True)
+    if getattr(options, "structured_adaptive", False):
+        settings.update(structured_adaptive=True)
     if options.font_agents:
         settings.update(font_agents=True, font_model=options.font_model)
     if options.file_describe:
@@ -272,7 +291,12 @@ def _process_job(options, output, raw, source, oda, tesseract, started, checkpoi
         save_json(checkpoint, state)
 
     layout, jobs = read_jobs(manifest, output, options.processing_group)
-    if not options.no_content and not tesseract and any(batch["processing_group"] in OCR_GROUPS for batch, _, _ in jobs):
+    ocr_batch_groups = OCR_GROUPS
+    if getattr(options, "word_adaptive", False):
+        ocr_batch_groups = OCR_GROUPS | WORD_GROUPS
+    if getattr(options, "ppt_adaptive", False):
+        ocr_batch_groups = ocr_batch_groups | PPT_GROUPS
+    if not options.no_content and not tesseract and any(batch["processing_group"] in ocr_batch_groups for batch, _, _ in jobs):
         detected = find_tesseract()
         if detected:
             try:
@@ -760,6 +784,19 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
             args.append("--pdf-no-verify")
         if getattr(options, "pdf_retry_failed", False):
             args.append("--pdf-retry-failed")
+    if getattr(options, "pdf_adaptive", False) and group == "pdf":
+        args.append("--pdf-adaptive")
+    if getattr(options, "word_adaptive", False) and group in WORD_GROUPS:
+        args.append("--word-adaptive")
+    if getattr(options, "ppt_adaptive", False) and group in PPT_GROUPS:
+        args.append("--ppt-adaptive")
+    # Text Adaptive không cần OCR: nhóm van-ban/nhat-ky-ky-thuat không vào
+    # ocr_batch_groups và không nhận tham số tesseract/aero ở đây.
+    if getattr(options, "text_adaptive", False) and group in TEXT_GROUPS:
+        args.append("--text-adaptive")
+    # Structured/Code/Markup/Config cũng không cần OCR (định dạng văn bản thuần).
+    if getattr(options, "structured_adaptive", False) and group in STRUCTURED_GROUPS:
+        args.append("--structured-adaptive")
     if oda:
         args.extend(["--oda-path", str(oda)])
     if getattr(options, "archive_temp_dir", None):
@@ -771,7 +808,8 @@ def process_batch(options, raw, oda, tesseract, batch, template, directory, numb
             "--proofread-text", "--proofread-model", options.vlm_model,
             "--proofread-limit", str(remaining),
         ])
-    if group in OCR_GROUPS:
+    if group in OCR_GROUPS or (getattr(options, "word_adaptive", False) and group in WORD_GROUPS) \
+            or (getattr(options, "ppt_adaptive", False) and group in PPT_GROUPS):
         bundled = os.environ.get("SILVER_BUNDLED_RUNTIME") == "1"
         # PaddleOCR đã gỡ khỏi app (21/12/2026): legacy chỉ còn Tesseract;
         # ảnh/PDF đọc bằng AERO (detector VLM grounding) hoặc metadata-only.
@@ -934,6 +972,11 @@ def restore_options(options):
     options.pdf_verifier_model = settings.get("pdf_verifier_model", "qwen3.5:9b")
     options.pdf_no_verify = settings.get("pdf_no_verify", False)
     options.pdf_retry_failed = settings.get("pdf_retry_failed", False)
+    options.pdf_adaptive = settings.get("pdf_adaptive", False)
+    options.word_adaptive = settings.get("word_adaptive", False)
+    options.ppt_adaptive = settings.get("ppt_adaptive", False)
+    options.text_adaptive = settings.get("text_adaptive", False)
+    options.structured_adaptive = settings.get("structured_adaptive", False)
     options.font_agents = settings.get("font_agents", False)
     if options.font_agents:
         options.font_model = settings["font_model"]
@@ -1003,6 +1046,32 @@ def main(argv=None):
                         help="Không kiểm chứng trường critical PDF scan bằng model thứ hai.")
     parser.add_argument("--pdf-retry-failed", action="store_true",
                         help="Chạy lại các trang PDF scan FAILED/PARTIAL khi resume.")
+    parser.add_argument("--pdf-adaptive", action="store_true",
+                        help="Bật PDF Adaptive Extraction (nhẹ, offline, không VLM) cho lô pdf: "
+                             "routing từng trang (native/OCR/hybrid/vector/blank) và "
+                             "full/semantic extraction xác định. Không dùng chung với --pdf-semantic.")
+    parser.add_argument("--word-adaptive", action="store_true",
+                        help="Bật Word Adaptive Extraction (nhẹ, offline, deterministic) cho lô "
+                              "word-docx/word-doc-chuyen-doi: trích xuất theo thứ tự tài liệu "
+                              "(đoạn, bảng, ảnh/OCR, textbox, chú thích, header/footer) và "
+                              "full/semantic extraction xác định. .doc cũ cần LibreOffice installed.")
+    parser.add_argument("--ppt-adaptive", action="store_true",
+                        help="Bật PowerPoint Adaptive Extraction (nhẹ, offline, deterministic) cho lô "
+                               "slide-pptx: trích xuất theo từng slide (tiêu đề, chữ, bảng, biểu đồ, "
+                               "nhóm hình, ảnh/OCR, SmartArt, ghi chú diễn giả) và full/semantic "
+                               "extraction xác định. .ppt cũ cần LibreOffice installed.")
+    parser.add_argument("--text-adaptive", action="store_true",
+                        help="Bật Text Adaptive Extraction (nhẹ, offline, deterministic) cho lô "
+                              "van-ban/nhat-ky-ky-thuat: FULL extraction giữ nguyên văn cho tệp "
+                              "ngắn (≤30000 ký tự đã giải mã), PROFILE có chọn lọc cho tệp dài "
+                              "(event/log, chẩn đoán, bảng, tham số, trạng thái, stack trace). "
+                              "Áp dụng .txt .log .slog .tlog .err .wrn .lst; không OCR/LLM.")
+    parser.add_argument("--structured-adaptive", action="store_true",
+                        help="Bật Structured/Code/Markup/Config Adaptive Extraction (nhẹ, offline, "
+                              "deterministic, không thực thi code/SQL) cho lô van-ban/nhat-ky-ky-thuat: "
+                              "FULL extraction cho tệp ngắn (≤30000 ký tự), profile thành phần quá lớn, "
+                              "SEMANTIC extractive cho tệp dài; che giá trị nhạy cảm trước khi ghi. "
+                              "Áp dụng .json .xml .yaml .sql .html .css .py .js .c .sh .ini .toml ...")
     parser.add_argument("--aero", action="store_true",
                         help="Bật OCR engine AERO (V2) cho ảnh và trang PDF cần OCR qua seam compat "
                              "(SILVER_AERO_ENABLED=1 trong subprocess); mặc định TẮT — "
